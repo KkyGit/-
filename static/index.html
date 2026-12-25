@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>网络部账号管理后台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="login-view" class="login-view">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">网</div>
+        <div>
+          <h1>网络部账号管理后台</h1>
+          <p>Account &amp; Device Management Console</p>
+        </div>
+      </div>
+      <form id="login-form" autocomplete="off">
+        <label class="field">
+          <span>管理员账号</span>
+          <input type="text" id="login-user" name="username" placeholder="请输入管理员账号" required autofocus>
+        </label>
+        <label class="field">
+          <span>登录密码</span>
+          <input type="password" id="login-pass" name="password" placeholder="请输入密码" required>
+        </label>
+        <div id="login-error" class="login-error"></div>
+        <button type="submit" class="btn btn-primary btn-block btn-lg">登 录</button>
+      </form>
+      <div class="login-hint">
+        默认管理员账号：<code>admin</code> / <code>admin123</code><br>
+        登录后可在「系统设置」中修改密码
+      </div>
+    </div>
+    <div class="login-footer">网络部设备与账号统一管理 · 数据本地存储</div>
+  </div>
+
+  <div id="app-view" class="app-view hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">网</div>
+        <div>
+          <strong>账号管理后台</strong>
+          <span>网络部 · 设备与账号</span>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <div class="nav-group">总览</div>
+        <a href="#dashboard" data-view="dashboard" class="nav-item"><i class="ico">◫</i><span>仪表盘</span></a>
+        <div class="nav-group">业务数据</div>
+        <a href="#devices" data-view="devices" class="nav-item"><i class="ico">▣</i><span>设备账号</span><em id="nav-count-devices"></em></a>
+        <a href="#sims" data-view="sims" class="nav-item"><i class="ico">▤</i><span>手机卡</span><em id="nav-count-sims"></em></a>
+        <a href="#wechats" data-view="wechats" class="nav-item"><i class="ico">◈</i><span>微信号</span><em id="nav-count-wechats"></em></a>
+        <a href="#notes" data-view="notes" class="nav-item"><i class="ico">✎</i><span>备注日志</span></a>
+        <a href="#cancelled" data-view="cancelled" class="nav-item"><i class="ico">⊘</i><span>注销卡</span></a>
+        <div class="nav-group">运营</div>
+        <a href="#reports" data-view="reports" class="nav-item"><i class="ico">◰</i><span>客资上报</span></a>
+        <a href="#review" data-view="review" class="nav-item"><i class="ico">✓</i><span>客资列表</span></a>
+        <div class="nav-group">系统</div>
+        <a href="#users" data-view="users" class="nav-item"><i class="ico">♟</i><span>组员管理</span></a>
+        <a href="#options" data-view="options" class="nav-item"><i class="ico">☷</i><span>选项字典</span></a>
+        <a href="#logs" data-view="logs" class="nav-item"><i class="ico">◷</i><span>操作日志</span></a>
+        <a href="#settings" data-view="settings" class="nav-item"><i class="ico">⚙</i><span>系统设置</span></a>
+      </nav>
+      <div class="sidebar-foot">v1.0 · 本地 SQLite 数据库</div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu" id="mobile-menu" title="菜单">☰</button>
+          <h2 id="page-title">仪表盘</h2>
+          <span class="topbar-sub" id="page-sub"></span>
+        </div>
+        <div class="topbar-right">
+          <a class="btn btn-outline btn-sm" href="/api/export/xlsx" download>⇩ 导出 Excel</a>
+          <span class="role-tag" id="role-tag"></span>
+          <div class="admin-chip" id="admin-chip"></div>
+          <button class="btn btn-ghost btn-sm" id="logout-btn">退出登录</button>
+        </div>
+      </header>
+      <main id="view-root" class="view-root"></main>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="popover-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

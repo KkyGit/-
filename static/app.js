@@ -1,0 +1,1440 @@
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const VIEW_TITLES = {
+  dashboard: ['仪表盘', '数据总览'], devices: ['设备账号', '双卡槽设备与抖音账号'],
+  sims: ['手机卡', 'SIM 卡与使用状态'], wechats: ['微信号', '微信账号登记'],
+  notes: ['备注日志', '设备与卡务动态'], cancelled: ['注销卡', '已注销号码'],
+  reports: ['客资上报', '单据截图与凭证上传'], review: ['客资列表', '全部客资上报审核'],
+  options: ['选项字典', '下拉选项与状态词典'], logs: ['操作日志', '管理员变更记录'],
+  users: ['组员管理', '唯一组织与组员权限'], settings: ['系统设置', '密码与数据维护'],
+};
+const PERM_NAMES = {
+  dashboard: '仪表盘', devices: '设备账号', sims: '手机卡', wechats: '微信号',
+  notes: '备注日志', cancelled: '注销卡', options: '选项字典',
+  reports: '客资上报', review: '客资列表',
+  logs: '操作日志', settings: '系统设置', users: '组员管理',
+};
+const state = { user: null, options: {}, view: 'dashboard', tableState: {}, revealed: new Set() };
+const TOKEN_KEY = 'account_admin_token';
+const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } };
+const setToken = (v) => { try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch (e) {} };
+
+function toast(msg, type = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  $('#toast-root').appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = getToken();
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const res = await fetch('/api/' + path, {
+    credentials: 'same-origin',
+    ...opts,
+    headers: { ...headers, ...(opts.headers || {}) },
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (res.status === 401) {
+    const msg = path === 'login' ? (data.error || '账号或密码错误') : '登录已过期';
+    setToken(''); state.user = null; $('#app-view').classList.add('hidden'); $('#login-view').classList.remove('hidden');
+    throw new Error(msg);
+  }
+  if (!res.ok || data.ok === false) throw new Error(data.error || '请求失败');
+  return data;
+}
+function statusClass(v) {
+  const s = String(v || '');
+  if (!s || s === '无') return 'b-muted';
+  if (/正常|使用中/.test(s)) return 'b-normal';
+  if (/封禁|禁言三年/.test(s)) return 'b-danger';
+  if (/禁言/.test(s)) return 'b-warn';
+  if (/注销/.test(s)) return 'b-purple';
+  if (/闲置|无号|无卡/.test(s)) return 'b-muted';
+  return 'b-info';
+}
+function can(key, level = 'view') {
+  const p = state.user?.permissions?.[key];
+  return !!p && (level !== 'edit' || p === 'edit');
+}
+function canAnyEdit() {
+  return Object.values(state.user?.permissions || {}).some(v => v === 'edit');
+}
+function badge(v, extra = '') {
+  return `<span class="badge ${statusClass(v)}"${extra ? ' ' + extra : ''}>${esc(v || '未设置')}</span>`;
+}
+function reviewBadge(status) {
+  const map = { pending: ['b-warn', '待审核'], approved: ['b-normal', '已通过'], rejected: ['b-danger', '已驳回'] };
+  const [cls, label] = map[status] || ['b-muted', '待审核'];
+  return `<span class="badge badge-static ${cls}">${label}</span>`;
+}
+function openImageZoom(url) {
+  modal(`<div class="modal-head"><h3>凭证图片</h3><button class="icon-btn" data-close>×</button></div>
+    <div class="modal-body" style="text-align:center"><img src="${esc(url)}" style="max-width:100%;max-height:70vh;border-radius:8px"></div>
+    <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button></div>`, 'wide');
+}
+function openReportDetail(row) {
+  modal(`<div class="modal-head"><h3>客资上报详情</h3><button class="icon-btn" data-close>×</button></div>
+    <div class="modal-body">
+      <div class="form-section"><h4>基本信息</h4><div class="detail-grid">
+        <div class="detail-item"><span>上报人</span><strong>${esc(row.username)}</strong></div>
+        <div class="detail-item"><span>上报时间</span><strong>${esc(row.created_at)}</strong></div>
+        <div class="detail-item"><span>审核状态</span><strong>${reviewBadge(row.review_status)}</strong></div>
+        <div class="detail-item"><span>审核人 / 时间</span><strong>${row.reviewed_by ? esc(row.reviewed_by + ' · ' + row.reviewed_at) : '—'}</strong></div>
+      </div></div>
+      <div class="form-section"><h4>上报备注</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(row.remark || '—')}</div></div>
+      <div class="form-section"><h4>审核意见</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(row.review_note || '—')}</div></div>
+      <div class="form-section"><h4>凭证图片（${(row.files || []).length} 张）</h4>
+        <div class="report-imgs">${(row.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button></div>`, 'wide');
+  $$('#modal-root [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
+}
+function barColor(label) {
+  if (/^正常$|^使用中$/.test(label)) return '#16a34a';
+  if (/封禁|禁言三年/.test(label)) return '#dc2626';
+  if (/禁言/.test(label)) return '#f59e0b';
+  if (/注销/.test(label)) return '#8b5cf6';
+  if (/闲置|无号|无卡|^无$/.test(label)) return '#94a3b8';
+  if (label === '联通') return '#2563eb';
+  if (label === '移动') return '#0ea5e9';
+  if (label === '电信') return '#f97316';
+  return '#2563eb';
+}
+function ts(t) { return esc(t || ''); }
+function optList(cat) { return state.options[cat] || []; }
+function inputField(name, label, value, opts = {}) {
+  const required = opts.required ? ' required' : '';
+  if (opts.list) {
+    const cur = String(value || '');
+    const values = (opts.values || []).filter(v => v && v !== cur);
+    const items = cur ? [...values, cur] : values;
+    return `<label class="field"><span>${esc(label)}</span><select name="${name}"${required}>
+      <option value="" ${!cur ? 'selected' : ''}>—</option>
+      ${items.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+    </select></label>`;
+  }
+  const placeholder = opts.placeholder ? ` placeholder="${esc(opts.placeholder)}"` : '';
+  if (opts.type) return `<label class="field"><span>${esc(label)}</span><input type="${esc(opts.type)}" name="${name}" value="${esc(value || '')}"${placeholder}${required}></label>`;
+  const cls = opts.textarea ? 'long-text' : 'short-text';
+  const rows = opts.rows || (opts.textarea ? 3 : 1);
+  return `<label class="field${opts.textarea ? ' field-wide' : ''}"><span>${esc(label)}</span><textarea name="${name}" class="${cls}" rows="${rows}"${placeholder}${required}>${esc(value || '')}</textarea></label>`;
+}
+function tstate(view, defaults) {
+  if (!state.tableState[view]) state.tableState[view] = Object.assign({ q: '', page: 1, size: 20, filters: {}, selected: new Set() }, defaults || {});
+  return state.tableState[view];
+}
+
+/* ---------------- login / bootstrap ---------------- */
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const err = $('#login-error');
+  err.classList.remove('show');
+  try {
+    const data = await api('login', {
+      method: 'POST',
+      body: JSON.stringify({ username: $('#login-user').value.trim(), password: $('#login-pass').value }),
+    });
+    setToken(data.token || '');
+    state.user = data.user;
+    $('#login-pass').value = '';
+    await enterApp();
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.add('show');
+  }
+});
+$('#logout-btn').addEventListener('click', async () => {
+  try { await api('logout', { method: 'POST' }); } catch (e) {}
+  setToken('');
+  state.user = null;
+  $('#app-view').classList.add('hidden');
+  $('#login-view').classList.remove('hidden');
+});
+$('#mobile-menu').addEventListener('click', () => $('#nav').classList.toggle('open'));
+$('#nav').addEventListener('click', (e) => {
+  const a = e.target.closest('.nav-item');
+  if (a) $('#nav').classList.remove('open');
+});
+
+async function enterApp() {
+  const boot = await api('bootstrap');
+  state.user = boot.user;
+  state.options = boot.options;
+  $('#admin-chip').textContent = '👤 ' + boot.user.username;
+  $('#role-tag').textContent = boot.user.role_name || '未分配角色';
+  $('#role-tag').classList.toggle('readonly', !canAnyEdit());
+  $$('.nav-item').forEach(a => a.classList.toggle('hidden',
+    !can(a.dataset.view) || (a.dataset.view === 'review' && !state.user.is_super)));
+  $$('.nav-group').forEach(g => {
+    let next = g.nextElementSibling, visible = false;
+    while (next && !next.classList.contains('nav-group')) {
+      if (next.classList.contains('nav-item') && !next.classList.contains('hidden')) visible = true;
+      next = next.nextElementSibling;
+    }
+    g.classList.toggle('hidden', !visible);
+  });
+  const exportBtn = $('.topbar-right [href="/api/export/xlsx"]');
+  if (exportBtn) exportBtn.classList.toggle('hidden', !canAnyEdit());
+  $('#login-view').classList.add('hidden');
+  $('#app-view').classList.remove('hidden');
+  const dash = await api('dashboard').catch(() => null);
+  $('#nav-count-devices').textContent = dash.data.devices;
+  $('#nav-count-sims').textContent = dash.data.sims;
+  $('#nav-count-wechats').textContent = dash.data.wechats;
+  const hash = location.hash.replace('#', '');
+  renderView(VIEW_TITLES[hash] ? hash : 'dashboard');
+}
+async function start() {
+  try {
+    const me = await api('me');
+    if (me.user) {
+      state.user = me.user;
+      await enterApp();
+      return;
+    }
+  } catch (e) {}
+  setToken('');
+  state.user = null;
+  $('#app-view').classList.add('hidden');
+  $('#login-view').classList.remove('hidden');
+}
+window.addEventListener('hashchange', () => {
+  if (!state.user) return;
+  const v = location.hash.replace('#', '');
+  if (VIEW_TITLES[v]) renderView(v);
+});
+
+/* ---------------- router ---------------- */
+function renderView(name) {
+  if (!VIEW_TITLES[name] || !can(name)) {
+    const first = Object.keys(VIEW_TITLES).find(k => can(k));
+    if (!first) {
+      $('#view-root').innerHTML = '<div class="card"><div class="empty">当前账号未分配任何菜单权限，请联系超级管理员。</div></div>';
+      return;
+    }
+    name = first;
+    location.hash = '#' + name;
+  }
+  state.view = name;
+  $('#page-title').textContent = VIEW_TITLES[name][0];
+  $('#page-sub').textContent = VIEW_TITLES[name][1];
+  $$('.nav-item').forEach(a => a.classList.toggle('active', a.dataset.view === name));
+  const root = $('#view-root');
+  root.innerHTML = '';
+  closePopover();
+  const fn = {
+    dashboard: renderDashboard, devices: renderDevices, sims: renderSims,
+    wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
+    reports: renderReports, review: renderReview,
+    options: renderOptions, logs: renderLogs, users: renderUsers, settings: renderSettings,
+  }[name];
+  fn(root);
+}
+
+/* ---------------- dashboard ---------------- */
+async function renderDashboard(root) {
+  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
+  const d = (await api('dashboard')).data;
+  const stat = (label, val, foot, color) =>
+    `<div class="stat-card" style="--accent:${color}"><div class="stat-label">${label}</div><div class="stat-value">${val}</div><div class="stat-foot">${foot}</div></div>`;
+  const dist = (title, rows, nav, filterKey, colorFn = barColor) => {
+    const total = rows.reduce((s, r) => s + r.cnt, 0) || 1;
+    return `<div class="card"><div class="card-head"><h3>${title}</h3><small>点击跳转明细</small></div><div class="card-body">
+      ${rows.length ? rows.map(r => `<div class="dist-row" data-nav="${nav}" data-filter="${filterKey}" data-value="${esc(r.status || r.name)}">
+        <div class="dist-name" title="${esc(r.status || r.name)}">${esc(r.status || r.name || '空')}</div>
+        <div class="dist-bar"><div class="dist-fill" style="width:${(r.cnt / total * 100).toFixed(1)}%;background:${colorFn(r.status || r.name || '')}"></div></div>
+        <div class="dist-num">${r.cnt}</div></div>`).join('') : '<div class="empty">暂无数据</div>'}
+    </div></div>`;
+  };
+  root.innerHTML = `
+    <div class="stats-grid">
+      ${stat('设备总数', d.devices, `双卡设备 ${d.dual_slot} 台 · 卡槽1账号 ${d.slot1_accounts} 个`, '#2563eb')}
+      ${stat('手机卡总数', d.sims, `使用中 ${d.sim_usage.find(x => x.name === '使用中')?.cnt || 0} 张`, '#16a34a')}
+      ${stat('微信号总数', d.wechats, '已登记微信账号', '#8b5cf6')}
+      ${stat('备注 / 注销卡', `${d.notes} / ${d.cancelled}`, '动态记录与注销号码', '#f59e0b')}
+    </div>
+    <div class="dash-grid">
+      ${dist('设备账号状态分布', d.device_status, 'devices', 'status')}
+      ${dist('手机卡使用情况', d.sim_usage, 'sims', 'usage')}
+      ${dist('手机卡抖音状态', d.sim_douyin, 'sims', 'douyin')}
+      ${dist('运营商分布（卡槽）', d.operator_dist, 'devices', 'carrier', barColor)}
+    </div>
+    <div class="dash-grid">
+      <div class="card"><div class="card-head"><h3>运营人设备数量 TOP 10</h3></div><div class="card-body">
+        ${d.top_operators.map((r, i) => `<div class="dist-row" data-nav="devices" data-filter="operator" data-value="${esc(r.name)}">
+          <div class="dist-name">${i + 1}. ${esc(r.name)}</div>
+          <div class="dist-bar"><div class="dist-fill" style="width:${(r.cnt / (d.top_operators[0]?.cnt || 1) * 100).toFixed(1)}%;background:#2563eb"></div></div>
+          <div class="dist-num">${r.cnt}</div></div>`).join('')}
+      </div></div>
+      <div class="card"><div class="card-head"><h3>最近备注</h3><a class="link-btn" href="#notes">查看全部 →</a></div><div class="card-body">
+        ${d.recent_notes.map(n => `<div style="padding:7px 0;border-bottom:1px dashed #edf2f7"><span class="muted" style="font-size:12px">${ts(n.note_date)}</span><div>${esc(n.content)}</div></div>`).join('') || '<div class="empty">暂无备注</div>'}
+      </div></div>
+    </div>
+    <div class="card"><div class="card-head"><h3>最近操作记录</h3><a class="link-btn" href="#logs">全部日志 →</a></div>
+      <div class="table-scroll"><table><thead><tr><th>时间</th><th>管理员</th><th>操作</th><th>对象</th><th>详情</th></tr></thead><tbody>
+      ${d.recent_logs.map(l => `<tr><td class="num muted">${ts(l.created_at)}</td><td>${ts(l.admin)}</td><td>${ts(l.action)}</td><td>${ts(l.entity)}</td><td>${esc(l.detail)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">暂无操作记录</td></tr>'}
+      </tbody></table></div></div>`;
+  root.querySelectorAll('.dist-row[data-nav]').forEach(el => el.addEventListener('click', () => {
+    if (!can(el.dataset.nav)) return toast('当前账号没有该模块的访问权限', 'err');
+    const t = tstate(el.dataset.nav);
+    t.filters[el.dataset.filter] = el.dataset.value;
+    t.page = 1;
+    location.hash = '#' + el.dataset.nav;
+    if (state.view === el.dataset.nav) renderView(el.dataset.nav);
+  }));
+}
+
+/* ---------------- shared table helpers ---------------- */
+function selectHtml(name, label, options, value, includeAll = true, allLabel = '全部') {
+  return `<label class="field" style="margin:0"><select name="${name}" data-filter="${name}" aria-label="${esc(label)}">
+    ${includeAll ? `<option value="">${allLabel}</option>` : ''}
+    ${options.map(v => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(v || '空')}</option>`).join('')}
+  </select></label>`;
+}
+function buildQuery(ts, mapped) {
+  const p = new URLSearchParams();
+  if (ts.q) p.set('q', ts.q);
+  p.set('page', ts.page);
+  p.set('size', ts.size);
+  Object.entries(mapped).forEach(([key, param]) => {
+    if (ts.filters[key]) p.set(param, ts.filters[key]);
+  });
+  return p.toString();
+}
+function renderPager(ts, total, refresh) {
+  const pages = Math.max(1, Math.ceil(total / ts.size));
+  const el = $('#pager');
+  if (!el) return;
+  el.innerHTML = `<span>共 <b>${total}</b> 条 · 第 ${ts.page} / ${pages} 页</span>
+    <div class="pager-btns">
+      <select id="page-size" style="width:auto;padding:5px 8px;font-size:12px">
+        ${[20, 50, 100, 200].map(n => `<option value="${n}" ${n === ts.size ? 'selected' : ''}>${n} 条/页</option>`).join('')}
+      </select>
+      <button class="btn btn-outline btn-sm" data-p="prev" ${ts.page <= 1 ? 'disabled' : ''}>上一页</button>
+      <button class="btn btn-outline btn-sm" data-p="next" ${ts.page >= pages ? 'disabled' : ''}>下一页</button>
+    </div>`;
+  el.querySelector('#page-size').onchange = (e) => { ts.size = +e.target.value; ts.page = 1; refresh(); };
+  el.querySelectorAll('[data-p]').forEach(b => b.onclick = () => {
+    if (b.dataset.p === 'prev' && ts.page > 1) ts.page--;
+    if (b.dataset.p === 'next' && ts.page < pages) ts.page++;
+    refresh();
+  });
+}
+function bindToolbar(root, ts, refresh, filterMap) {
+  const search = root.querySelector('[data-search]');
+  let timer;
+  if (search) {
+    search.value = ts.q || '';
+    search.addEventListener('input', () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { ts.q = search.value.trim(); ts.page = 1; refresh(); }, 220);
+    });
+  }
+  root.querySelectorAll('[data-filter]').forEach(sel => {
+    const key = sel.dataset.filter;
+    if (ts.filters[key]) sel.value = ts.filters[key];
+    sel.addEventListener('change', () => { ts.filters[key] = sel.value; ts.page = 1; refresh(); });
+  });
+}
+function bindQuickBadges(scope, onSave) {
+  const editable = can(state.view, 'edit');
+  scope.querySelectorAll('[data-quick]').forEach(el => {
+    if (!editable) {
+      el.classList.add('badge-static', 'readonly');
+      el.removeAttribute('data-quick');
+      return;
+    }
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const kind = el.dataset.quick;
+      const cat = el.dataset.cat || '账号状态';
+      openStatusPopover(el, {
+        title: el.dataset.title || '修改状态',
+        options: optList(cat),
+        current: el.dataset.status || '',
+        onSave: (val) => onSave(el, kind, val),
+      });
+    });
+  });
+}
+function openStatusPopover(anchor, cfg) {
+  closePopover();
+  const pop = document.createElement('div');
+  pop.className = 'popover';
+  pop.innerHTML = `<h4>${esc(cfg.title)}</h4>
+    <div class="pop-chips">${cfg.options.map(v => `<span class="chip ${v === cfg.current ? 'active' : ''}" data-v="${esc(v)}">${esc(v)}</span>`).join('')}</div>`;
+  $('#popover-root').appendChild(pop);
+  pop.querySelectorAll('.chip').forEach(c => c.addEventListener('click', async () => {
+    try { await cfg.onSave(c.dataset.v); closePopover(); } catch (e) { toast(e.message, 'err'); }
+  }));
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.min(Math.max(8, r.left), window.innerWidth - 275) + 'px';
+  pop.style.top = Math.min(r.bottom + 6, window.innerHeight - 220) + 'px';
+  setTimeout(() => {
+    const onDoc = (e) => { if (!pop.contains(e.target) && e.target !== anchor) { closePopover(); document.removeEventListener('mousedown', onDoc); } };
+    document.addEventListener('mousedown', onDoc);
+  }, 0);
+}
+function closePopover() { $('#popover-root').innerHTML = ''; }
+
+function modal(html, wide = '') {
+  $('#modal-root').innerHTML = `<div class="modal-mask"><div class="modal ${wide}">${html}</div></div>`;
+  const mask = $('.modal-mask');
+  mask.addEventListener('mousedown', e => { if (e.target === mask) closeModal(); });
+  $$('[data-close]').forEach(b => b.addEventListener('click', closeModal));
+}
+function closeModal() { $('#modal-root').innerHTML = ''; }
+function confirmDelete(text, onConfirm) {
+  modal(`<div class="modal-head"><h3>确认删除</h3><button class="icon-btn" data-close>×</button></div>
+    <div class="modal-body"><p>${esc(text)}</p><p class="muted" style="font-size:12px">删除后不可恢复，操作会记入日志。</p></div>
+    <div class="modal-foot"><button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirm-del">确认删除</button></div>`, 'narrow');
+  $('#confirm-del').onclick = async () => { try { await onConfirm(); closeModal(); } catch (e) { toast(e.message, 'err'); } };
+}
+function openForm(title, sections, onSubmit) {
+  const body = sections.map(sec => `<div class="form-section"><h4>${esc(sec.title)}</h4>
+    <div class="form-grid">${sec.fields.map(f => inputField(f.name, f.label, f.value, f)).join('')}</div></div>`).join('');
+  modal(`<div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" data-close>×</button></div>
+    <form id="entity-form"><div class="modal-body">${body}</div>
+    <div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`);
+  $$('#entity-form textarea').forEach(ta => ta.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    if (ta.classList.contains('short-text') || e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      $('#entity-form').requestSubmit();
+    }
+  }));
+  $('#entity-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const data = {};
+    fd.forEach((v, k) => data[k] = String(v).trim());
+    try { await onSubmit(data); closeModal(); } catch (ex) { toast(ex.message, 'err'); }
+  };
+}
+
+/* ---------------- devices ---------------- */
+function renderDevices(root) {
+  const ts = tstate('devices');
+  const editable = can('devices', 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = `<div class="card">
+    <div class="toolbar">
+      <input class="search" data-search placeholder="搜索编号 / 运营人 / 号码 / 抖音uid…">
+      ${selectHtml('operator', '运营人', optList('运营人'), ts.filters.operator)}
+      ${selectHtml('status', '账号状态', optList('账号状态'), ts.filters.status)}
+      ${selectHtml('carrier', '运营商', optList('运营商'), ts.filters.carrier)}
+      <select data-filter="slot" aria-label="卡槽">
+        <option value="">全部卡槽</option><option value="dual" ${ts.filters.slot === 'dual' ? 'selected' : ''}>双卡设备</option>
+        <option value="single" ${ts.filters.slot === 'single' ? 'selected' : ''}>单卡设备</option>
+        <option value="empty" ${ts.filters.slot === 'empty' ? 'selected' : ''}>无卡/空设备</option>
+      </select>
+      <div class="spacer"></div>
+      ${editable ? '<button class="btn btn-primary btn-sm" id="add-device">+ 新增设备</button>' : '<span class="role-tag readonly">只读视图</span>'}
+    </div>
+    <div id="batch-slot"></div>
+    <div class="table-scroll" id="table-area"></div>
+    <div id="pager" class="pager"></div>
+  </div>`;
+  bindToolbar(root, ts, loadDevices, {});
+  if (editable) $('#add-device').onclick = () => deviceForm(null);
+  loadDevices();
+
+  async function loadDevices() {
+    const res = await api('devices?' + buildQuery(ts, { operator: 'operator', status: 'status', carrier: 'carrier', slot: 'slot' }));
+    const rows = res.rows;
+    const selected = ts.selected;
+    const slotCell = (r, n) => {
+      const num = r[`slot${n}_number`];
+      const carrier = r[`slot${n}_carrier`];
+      const uid = r[`slot${n}_douyin_uid`];
+      const bind = r[`slot${n}_bind_number`];
+      const st = r[`slot${n}_status`];
+      if (!num && !carrier && !uid && !bind && !st) return '<span class="empty-cell">—</span>';
+      return `<div class="slot-box"><div class="primary-val">${esc(num || '无卡号')}</div>
+        <div class="sub-val">${carrier ? esc(carrier) + ' · ' : ''}uid ${esc(uid || '—')}${bind && bind !== num ? ' · 绑定 ' + esc(bind) : ''}</div>
+        <div style="margin-top:3px">${badge(st)}</div></div>`;
+    };
+    $('#table-area').innerHTML = `<table><thead>
+      <tr class="group"><th rowspan="2" style="width:38px"><input type="checkbox" class="checkbox" id="chk-all"${dis}></th>
+        <th rowspan="2">设备编号</th><th rowspan="2">运营人</th><th colspan="5">卡槽 1</th><th colspan="5">卡槽 2</th><th rowspan="2">操作</th></tr>
+      <tr><th>号码</th><th>运营商</th><th>抖音uid</th><th>绑定号码</th><th>账号状态</th>
+          <th>号码</th><th>运营商</th><th>抖音uid</th><th>绑定号码</th><th>账号状态</th></tr></thead><tbody>
+      ${rows.map(r => `<tr class="${selected.has(r.id) ? 'selected' : ''}" data-id="${r.id}">
+        <td><input type="checkbox" class="checkbox chk-row" value="${r.id}" ${selected.has(r.id) ? 'checked' : ''}${dis}></td>
+        <td class="num"><b>${esc(r.device_no)}</b></td>
+        <td>${esc(r.operator || '—')}</td>
+        <td class="num">${esc(r.slot1_number || '—')}</td><td>${esc(r.slot1_carrier || '—')}</td>
+        <td class="num">${esc(r.slot1_douyin_uid || '—')}</td><td class="num">${esc(r.slot1_bind_number || '—')}</td>
+        <td><span class="badge ${statusClass(r.slot1_status)}" data-quick="device" data-slot="1" data-cat="账号状态" data-status="${esc(r.slot1_status)}">${esc(r.slot1_status || '未设置')}</span></td>
+        <td class="num">${esc(r.slot2_number || '—')}</td><td>${esc(r.slot2_carrier || '—')}</td>
+        <td class="num">${esc(r.slot2_douyin_uid || '—')}</td><td class="num">${esc(r.slot2_bind_number || '—')}</td>
+        <td><span class="badge ${statusClass(r.slot2_status)}" data-quick="device" data-slot="2" data-cat="账号状态" data-status="${esc(r.slot2_status)}">${esc(r.slot2_status || '未设置')}</span></td>
+        <td class="actions"><button class="link-btn" data-act="detail"${dis}>详情</button><button class="link-btn" data-act="edit"${dis}>编辑</button><button class="link-btn danger" data-act="del"${dis}>删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="14" class="empty"><div class="empty-icon">▣</div>没有符合条件的设备</td></tr>'}
+      </tbody></table>`;
+    renderPager(ts, res.total, loadDevices);
+    bindQuickBadges($('#table-area'), async (el, kind, val) => {
+      const d = await api(`devices/${el.closest('tr').dataset.id}/status`, {
+        method: 'PATCH', body: JSON.stringify({ slot: el.dataset.slot, status: val }),
+      });
+      el.dataset.status = val;
+      el.textContent = val || '未设置';
+      el.className = 'badge ' + statusClass(val);
+      toast('状态已更新');
+    });
+    $$('#table-area tbody tr').forEach(tr => {
+      const id = +tr.dataset.id;
+      const row = rows.find(x => x.id === id);
+      tr.querySelector('.chk-row').onchange = (e) => {
+        if (e.target.checked) selected.add(id); else selected.delete(id);
+        tr.classList.toggle('selected', e.target.checked);
+        renderBatchBar();
+      };
+      tr.querySelector('[data-act="edit"]').onclick = () => deviceForm(row);
+      tr.querySelector('[data-act="del"]').onclick = () => confirmDelete(`确定删除设备 ${row.device_no} 吗？`, async () => {
+        await api('devices/' + id, { method: 'DELETE' }); selected.delete(id); toast('已删除', 'ok'); loadDevices();
+      });
+      tr.querySelector('[data-act="detail"]').onclick = () => deviceDetail(row);
+    });
+    $('#chk-all').onchange = (e) => {
+      rows.forEach(r => e.target.checked ? selected.add(r.id) : selected.delete(r.id));
+      loadDevices();
+    };
+    renderBatchBar();
+  }
+  function renderBatchBar() {
+    const box = $('#batch-slot');
+    if (!can(state.view, 'edit') || !ts.selected.size) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="batch-bar" style="margin:12px 16px 0">
+      <span>已选 <b>${ts.selected.size}</b> 条</span>
+      <select id="batch-slot-no" style="width:auto"><option value="1">卡槽1状态</option><option value="2">卡槽2状态</option></select>
+      <select id="batch-status" style="width:auto"><option value="">--选择状态--</option>${optList('账号状态').map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('')}</select>
+      <button class="btn btn-primary btn-sm" id="batch-apply">批量应用</button>
+      <button class="btn btn-ghost btn-sm" id="batch-clear">取消选择</button></div>`;
+    $('#batch-apply').onclick = async () => {
+      const status = $('#batch-status').value;
+      if (!status) return toast('请选择状态', 'err');
+      const r = await api('devices/batch-status', {
+        method: 'POST', body: JSON.stringify({ ids: [...ts.selected], slot: $('#batch-slot-no').value, status }),
+      });
+      toast(`已更新 ${r.count} 条记录`, 'ok'); ts.selected.clear(); loadDevices();
+    };
+    $('#batch-clear').onclick = () => { ts.selected.clear(); loadDevices(); };
+  }
+  function deviceForm(row) {
+    const ops = optList('运营人'), carriers = optList('运营商'), statuses = optList('账号状态');
+    openForm(row ? `编辑设备 ${row.device_no}` : '新增设备', [
+      { title: '基础信息', fields: [
+        { name: 'device_no', label: '设备编号', value: row?.device_no, placeholder: '如 156 或 P11', required: true },
+        { name: 'operator', label: '运营人', value: row?.operator, list: 'operator', values: ops },
+      ]},
+      { title: '卡槽 1', fields: [
+        { name: 'slot1_number', label: '卡槽1号码', value: row?.slot1_number, placeholder: '11位手机号' },
+        { name: 'slot1_carrier', label: '运营商', value: row?.slot1_carrier, list: 'carrier', values: carriers },
+        { name: 'slot1_douyin_uid', label: '抖音uid', value: row?.slot1_douyin_uid },
+        { name: 'slot1_bind_number', label: '绑定号码', value: row?.slot1_bind_number },
+        { name: 'slot1_status', label: '账号状态', value: row?.slot1_status, list: 'status', values: statuses },
+      ]},
+      { title: '卡槽 2', fields: [
+        { name: 'slot2_number', label: '卡槽2号码', value: row?.slot2_number, placeholder: '11位手机号' },
+        { name: 'slot2_carrier', label: '运营商', value: row?.slot2_carrier, list: 'carrier', values: carriers },
+        { name: 'slot2_douyin_uid', label: '抖音uid', value: row?.slot2_douyin_uid },
+        { name: 'slot2_bind_number', label: '绑定号码', value: row?.slot2_bind_number },
+        { name: 'slot2_status', label: '账号状态', value: row?.slot2_status, list: 'status', values: statuses },
+      ]},
+    ], async (d) => {
+      if (row) await api('devices/' + row.id, { method: 'PUT', body: JSON.stringify(d) });
+      else await api('devices', { method: 'POST', body: JSON.stringify(d) });
+      toast(row ? '设备已更新' : '设备已新增', 'ok'); loadDevices();
+    });
+  }
+  function deviceDetail(row) {
+    const item = (label, val, quick) => `<div class="detail-item"><span>${label}</span><strong>${quick ? badge(val, 'data-quick="device" data-slot="' + quick + '" data-cat="账号状态" data-status="' + esc(val) + '"') : esc(val || '—')}</strong></div>`;
+    modal(`<div class="modal-head"><h3>设备 ${esc(row.device_no)} · 详情</h3><button class="icon-btn" data-close>×</button></div>
+      <div class="modal-body">
+        <div class="form-section"><h4>基础信息</h4><div class="detail-grid">${item('设备编号', row.device_no)}${item('运营人', row.operator)}</div></div>
+        <div class="form-section"><h4>卡槽 1（点击状态可直接修改）</h4><div class="detail-grid">
+          ${item('卡槽1号码', row.slot1_number)}${item('运营商', row.slot1_carrier)}${item('抖音uid', row.slot1_douyin_uid)}
+          ${item('绑定号码', row.slot1_bind_number)}${item('账号状态', row.slot1_status, '1')}</div></div>
+        <div class="form-section"><h4>卡槽 2（点击状态可直接修改）</h4><div class="detail-grid">
+          ${item('卡槽2号码', row.slot2_number)}${item('运营商', row.slot2_carrier)}${item('抖音uid', row.slot2_douyin_uid)}
+          ${item('绑定号码', row.slot2_bind_number)}${item('账号状态', row.slot2_status, '2')}</div></div>
+        <div class="muted" style="font-size:12px">创建：${esc(row.created_at)} · 最近更新：${esc(row.updated_at)}</div>
+      </div>
+      <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button>${can('devices', 'edit') ? '<button class="btn btn-primary" id="detail-edit">编辑此设备</button>' : ''}</div>`, 'wide');
+    bindQuickBadges($('#modal-root'), async (el, kind, val) => {
+      await api(`devices/${row.id}/status`, { method: 'PATCH', body: JSON.stringify({ slot: el.dataset.slot, status: val }) });
+      el.dataset.status = val; el.textContent = val || '未设置'; el.className = 'badge ' + statusClass(val);
+      toast('状态已更新'); loadDevices();
+    });
+    if ($('#detail-edit')) $('#detail-edit').onclick = () => { closeModal(); deviceForm(row); };
+  }
+}
+
+/* ---------------- sims ---------------- */
+function renderSims(root) {
+  const ts = tstate('sims');
+  const editable = can('sims', 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = `<div class="card">
+    <div class="toolbar">
+      <input class="search" data-search placeholder="搜索姓名 / 手机号 / 备注 / APP…">
+      ${selectHtml('usage', '使用情况', optList('使用状态'), ts.filters.usage)}
+      ${selectHtml('douyin', '抖音状态', optList('抖音状态'), ts.filters.douyin)}
+      ${selectHtml('card_type', '主副卡', optList('主副卡'), ts.filters.card_type)}
+      ${selectHtml('carrier', '运营商', optList('运营商'), ts.filters.carrier)}
+      <div class="spacer"></div>
+      ${editable ? '<button class="btn btn-primary btn-sm" id="add-sim">+ 新增手机卡</button>' : '<span class="role-tag readonly">只读视图</span>'}
+    </div>
+    <div id="batch-slot"></div>
+    <div class="table-scroll" id="table-area"></div>
+    <div id="pager" class="pager"></div>
+  </div>`;
+  bindToolbar(root, ts, loadSims, {});
+  if (editable) $('#add-sim').onclick = () => simForm(null);
+  loadSims();
+
+  async function loadSims() {
+    const res = await api('sims?' + buildQuery(ts, { usage: 'usage', douyin: 'douyin', card_type: 'card_type', carrier: 'carrier' }));
+    const rows = res.rows;
+    $('#table-area').innerHTML = `<table><thead><tr>
+      <th style="width:38px"><input type="checkbox" class="checkbox" id="chk-all"${dis}></th>
+      <th>编号</th><th>姓名</th><th>手机号码</th><th>主副卡</th><th>使用情况</th><th>抖音状态</th>
+      <th>绑定APP</th><th>备注</th><th>运营商</th><th>操作</th></tr></thead><tbody>
+      ${rows.map(r => `<tr class="${ts.selected.has(r.id) ? 'selected' : ''}" data-id="${r.id}">
+        <td><input type="checkbox" class="checkbox chk-row" value="${r.id}" ${ts.selected.has(r.id) ? 'checked' : ''}${dis}></td>
+        <td class="num">${esc(r.card_no)}</td><td>${esc(r.name || '—')}</td><td class="num"><b>${esc(r.phone || '—')}</b></td>
+        <td>${esc(r.card_type || '—')}</td>
+        <td><span class="badge ${statusClass(r.usage_status)}" data-quick="usage" data-cat="使用状态" data-title="修改使用情况" data-status="${esc(r.usage_status)}">${esc(r.usage_status || '未设置')}</span></td>
+        <td><span class="badge ${statusClass(r.douyin_status)}" data-quick="douyin" data-cat="抖音状态" data-title="修改抖音状态" data-status="${esc(r.douyin_status)}">${esc(r.douyin_status || '未设置')}</span></td>
+        <td>${esc(r.bound_apps || '—')}</td><td style="white-space:pre-wrap">${esc(r.remark || '—')}</td><td>${esc(r.carrier || '—')}</td>
+        <td class="actions"><button class="link-btn" data-act="edit"${dis}>编辑</button><button class="link-btn danger" data-act="del"${dis}>删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="11" class="empty"><div class="empty-icon">▤</div>没有符合条件的手机卡</td></tr>'}
+      </tbody></table>`;
+    renderPager(ts, res.total, loadSims);
+    bindQuickBadges($('#table-area'), async (el, kind, val) => {
+      const field = kind === 'usage' ? 'usage_status' : 'douyin_status';
+      await api(`sims/${el.closest('tr').dataset.id}/status`, { method: 'PATCH', body: JSON.stringify({ field, status: val }) });
+      el.dataset.status = val; el.textContent = val || '未设置'; el.className = 'badge ' + statusClass(val);
+      toast('状态已更新');
+    });
+    $$('#table-area tbody tr').forEach(tr => {
+      const id = +tr.dataset.id, row = rows.find(x => x.id === id);
+      tr.querySelector('.chk-row').onchange = (e) => {
+        e.target.checked ? ts.selected.add(id) : ts.selected.delete(id);
+        tr.classList.toggle('selected', e.target.checked); renderBatchBar();
+      };
+      tr.querySelector('[data-act="edit"]').onclick = () => simForm(row);
+      tr.querySelector('[data-act="del"]').onclick = () => confirmDelete(`确定删除手机号 ${row.phone} 吗？`, async () => {
+        await api('sims/' + id, { method: 'DELETE' }); ts.selected.delete(id); toast('已删除', 'ok'); loadSims();
+      });
+    });
+    $('#chk-all').onchange = (e) => { rows.forEach(r => e.target.checked ? ts.selected.add(r.id) : ts.selected.delete(r.id)); loadSims(); };
+    renderBatchBar();
+  }
+  function renderBatchBar() {
+    const box = $('#batch-slot');
+    if (!can(state.view, 'edit') || !ts.selected.size) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="batch-bar" style="margin:12px 16px 0"><span>已选 <b>${ts.selected.size}</b> 条</span>
+      <select id="batch-field"><option value="usage_status">使用情况</option><option value="douyin_status">抖音状态</option></select>
+      <select id="batch-status" style="width:auto"><option value="">--选择状态--</option></select>
+      <button class="btn btn-primary btn-sm" id="batch-apply">批量应用</button>
+      <button class="btn btn-ghost btn-sm" id="batch-clear">取消选择</button></div>`;
+    const sync = () => {
+      const cat = $('#batch-field').value === 'usage_status' ? '使用状态' : '抖音状态';
+      $('#batch-status').innerHTML = '<option value="">--选择状态--</option>' + optList(cat).map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+    };
+    sync();
+    $('#batch-field').onchange = sync;
+    $('#batch-apply').onclick = async () => {
+      const status = $('#batch-status').value;
+      if (!status) return toast('请选择状态', 'err');
+      const r = await api('sims/batch-status', {
+        method: 'POST', body: JSON.stringify({ ids: [...ts.selected], field: $('#batch-field').value, status }),
+      });
+      toast(`已更新 ${r.count} 条记录`, 'ok'); ts.selected.clear(); loadSims();
+    };
+    $('#batch-clear').onclick = () => { ts.selected.clear(); loadSims(); };
+  }
+  function simForm(row) {
+    openForm(row ? `编辑手机卡 ${row.phone}` : '新增手机卡', [{ title: '手机卡信息', fields: [
+      { name: 'card_no', label: '编号', value: row?.card_no },
+      { name: 'name', label: '姓名', value: row?.name, list: 'name', values: optList('负责人') },
+      { name: 'phone', label: '手机号码', value: row?.phone, required: true },
+      { name: 'card_type', label: '主副卡', value: row?.card_type, list: 'card_type', values: optList('主副卡') },
+      { name: 'usage_status', label: '使用情况', value: row?.usage_status, list: 'usage', values: optList('使用状态') },
+      { name: 'douyin_status', label: '抖音状态', value: row?.douyin_status, list: 'douyin', values: optList('抖音状态') },
+      { name: 'bound_apps', label: '绑定APP', value: row?.bound_apps, list: 'apps', values: optList('绑定APP') },
+      { name: 'carrier', label: '运营商', value: row?.carrier, list: 'carrier', values: optList('运营商') },
+      { name: 'remark', label: '备注', value: row?.remark, textarea: true },
+    ]}], async (d) => {
+      if (row) await api('sims/' + row.id, { method: 'PUT', body: JSON.stringify(d) });
+      else await api('sims', { method: 'POST', body: JSON.stringify(d) });
+      toast(row ? '手机卡已更新' : '手机卡已新增', 'ok'); loadSims();
+    });
+  }
+}
+
+/* ---------------- wechats ---------------- */
+function renderWechats(root) {
+  const ts = tstate('wechats');
+  const editable = can('wechats', 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = `<div class="card">
+    <div class="toolbar">
+      <input class="search" data-search placeholder="搜索运营人 / 微信名称 / 微信号 / 实名…">
+      ${selectHtml('operator', '运营人', optList('运营人'), ts.filters.operator)}
+      <div class="spacer"></div>
+      ${editable ? '<button class="btn btn-primary btn-sm" id="add-wx">+ 新增微信号</button>' : '<span class="role-tag readonly">只读视图</span>'}
+    </div>
+    <div class="table-scroll" id="table-area"></div>
+    <div id="pager" class="pager"></div>
+  </div>`;
+  bindToolbar(root, ts, loadWx, {});
+  if (editable) $('#add-wx').onclick = () => wxForm(null);
+  loadWx();
+
+  async function loadWx() {
+    const res = await api('wechats?' + buildQuery(ts, { operator: 'operator' }));
+    const rows = res.rows;
+    $('#table-area').innerHTML = `<table><thead><tr>
+      <th>运营人</th><th>微信名称</th><th>微信号</th><th>密码</th><th>绑定号码</th><th>实名</th><th>操作</th>
+      </tr></thead><tbody>
+      ${rows.map(r => `<tr data-id="${r.id}">
+        <td>${esc(r.operator || '—')}</td><td>${esc(r.nickname || '—')}</td><td><b>${esc(r.wechat_id || '—')}</b></td>
+        <td><div class="pwd-cell"><span>${state.revealed.has(r.id) ? esc(r.password || '—') : '••••••'}</span>
+          <button class="link-btn" data-eye="${r.id}">${state.revealed.has(r.id) ? '隐藏' : '显示'}</button></div></td>
+        <td class="num">${esc(r.bind_phone || '—')}</td><td>${esc(r.real_name || '—')}</td>
+        <td class="actions"><button class="link-btn" data-act="edit"${dis}>编辑</button><button class="link-btn danger" data-act="del"${dis}>删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="7" class="empty"><div class="empty-icon">◈</div>没有符合条件的微信号</td></tr>'}
+      </tbody></table>`;
+    renderPager(ts, res.total, loadWx);
+    $$('#table-area [data-eye]').forEach(b => b.onclick = () => {
+      const id = +b.dataset.eye;
+      state.revealed.has(id) ? state.revealed.delete(id) : state.revealed.add(id);
+      loadWx();
+    });
+    $$('#table-area tbody tr').forEach(tr => {
+      const id = +tr.dataset.id, row = rows.find(x => x.id === id);
+      tr.querySelector('[data-act="edit"]').onclick = () => wxForm(row);
+      tr.querySelector('[data-act="del"]').onclick = () => confirmDelete(`确定删除微信号 ${row.wechat_id} 吗？`, async () => {
+        await api('wechats/' + id, { method: 'DELETE' }); toast('已删除', 'ok'); loadWx();
+      });
+    });
+  }
+  function wxForm(row) {
+    openForm(row ? `编辑微信 ${row.wechat_id}` : '新增微信号', [{ title: '微信账号信息', fields: [
+      { name: 'operator', label: '运营人', value: row?.operator, list: 'operator', values: optList('运营人') },
+      { name: 'nickname', label: '微信名称', value: row?.nickname },
+      { name: 'wechat_id', label: '微信号', value: row?.wechat_id, required: true },
+      { name: 'password', label: '密码', value: row?.password },
+      { name: 'bind_phone', label: '绑定号码', value: row?.bind_phone },
+      { name: 'real_name', label: '实名', value: row?.real_name, list: 'realname', values: optList('负责人') },
+    ]}], async (d) => {
+      if (row) await api('wechats/' + row.id, { method: 'PUT', body: JSON.stringify(d) });
+      else await api('wechats', { method: 'POST', body: JSON.stringify(d) });
+      toast(row ? '微信号已更新' : '微信号已新增', 'ok'); loadWx();
+    });
+  }
+}
+
+/* ---------------- notes ---------------- */
+function renderNotes(root) {
+  const ts = tstate('notes');
+  const editable = can('notes', 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = `<div class="card">
+    <div class="toolbar"><input class="search" data-search placeholder="搜索日期或备注内容…"><div class="spacer"></div>
+      ${editable ? '<button class="btn btn-primary btn-sm" id="add-note">+ 新增备注</button>' : '<span class="role-tag readonly">只读视图</span>'}</div>
+    <div class="table-scroll" id="table-area"></div><div id="pager" class="pager"></div>
+  </div>`;
+  bindToolbar(root, ts, loadNotes, {});
+  if (editable) $('#add-note').onclick = () => noteForm(null);
+  loadNotes();
+
+  async function loadNotes() {
+    const res = await api('notes?' + buildQuery(ts, {}));
+    const rows = res.rows;
+    $('#table-area').innerHTML = `<table><thead><tr><th style="width:120px">日期</th><th>备注内容</th><th>关联信息</th><th style="width:130px">操作</th></tr></thead><tbody>
+      ${rows.map(r => {
+        const extra = [r.name, r.phone, r.card_type, r.usage_status, r.douyin_status, r.bound_apps, r.remark, r.carrier].filter(Boolean);
+        return `<tr data-id="${r.id}"><td class="num">${esc(r.note_date)}</td><td style="white-space:pre-wrap">${esc(r.content || '—')}</td>
+          <td>${extra.length ? extra.map(x => `<span class="tag">${esc(x)}</span>`).join('') : '<span class="empty-cell">—</span>'}</td>
+          <td class="actions"><button class="link-btn" data-act="edit"${dis}>编辑</button><button class="link-btn danger" data-act="del"${dis}>删除</button></td></tr>`;
+      }).join('') || '<tr><td colspan="4" class="empty"><div class="empty-icon">✎</div>暂无备注</td></tr>'}
+      </tbody></table>`;
+    renderPager(ts, res.total, loadNotes);
+    $$('#table-area tbody tr').forEach(tr => {
+      const id = +tr.dataset.id, row = rows.find(x => x.id === id);
+      tr.querySelector('[data-act="edit"]').onclick = () => noteForm(row);
+      tr.querySelector('[data-act="del"]').onclick = () => confirmDelete('确定删除此条备注吗？', async () => {
+        await api('notes/' + id, { method: 'DELETE' }); toast('已删除', 'ok'); loadNotes();
+      });
+    });
+  }
+  function noteForm(row) {
+    openForm(row ? '编辑备注' : '新增备注', [{ title: '备注信息', fields: [
+      { name: 'note_date', label: '日期', value: row?.note_date || new Date().toISOString().slice(0, 10), type: 'date' },
+      { name: 'content', label: '备注内容', value: row?.content, textarea: true, rows: 4, required: true },
+      { name: 'name', label: '关联姓名（选填）', value: row?.name },
+      { name: 'phone', label: '关联号码（选填）', value: row?.phone },
+      { name: 'remark', label: '补充备注（选填）', value: row?.remark, textarea: true },
+    ]}], async (d) => {
+      if (row) await api('notes/' + row.id, { method: 'PUT', body: JSON.stringify(d) });
+      else await api('notes', { method: 'POST', body: JSON.stringify(d) });
+      toast('备注已保存', 'ok'); loadNotes();
+    });
+  }
+}
+
+/* ---------------- cancelled ---------------- */
+function renderCancelled(root) {
+  const ts = tstate('cancelled');
+  const editable = can('cancelled', 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = `<div class="card">
+    <div class="toolbar"><input class="search" data-search placeholder="搜索注销号码 / 备注…">
+      <div class="spacer"></div>${editable ? '<button class="btn btn-primary btn-sm" id="add-cancelled">+ 添加</button>' : '<span class="role-tag readonly">只读视图</span>'}</div>
+    <div class="table-scroll" id="table-area"></div><div id="pager" class="pager"></div>
+  </div>`;
+  bindToolbar(root, ts, loadCancelled, {});
+  if (editable) $('#add-cancelled').onclick = () => cancelledForm(null);
+  loadCancelled();
+  function cancelledForm(row) {
+    openForm(row ? '编辑注销卡' : '新增注销卡', [{ title: '注销卡信息', fields: [
+      { name: 'phone', label: '注销号码', value: row?.phone, required: true },
+      { name: 'remark', label: '备注', value: row?.remark, textarea: true },
+    ]}], async (d) => {
+      if (row) await api('cancelled/' + row.id, { method: 'PUT', body: JSON.stringify(d) });
+      else await api('cancelled', { method: 'POST', body: JSON.stringify(d) });
+      toast(row ? '注销卡已更新' : '已添加', 'ok'); loadCancelled();
+    });
+  }
+  async function loadCancelled() {
+    const res = await api('cancelled?' + buildQuery(ts, {}));
+    $('#table-area').innerHTML = `<table><thead><tr><th>注销号码</th><th>备注</th><th>登记时间</th><th>操作</th></tr></thead><tbody>
+      ${res.rows.map(r => `<tr><td class="num"><b>${esc(r.phone)}</b></td><td style="white-space:pre-wrap">${esc(r.remark || '—')}</td><td class="num muted">${esc(r.created_at)}</td>
+        <td class="actions"><button class="link-btn" data-edit="${r.id}"${dis}>编辑</button><button class="link-btn danger" data-del="${r.id}"${dis}>删除</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">暂无注销卡</td></tr>'}
+      </tbody></table>`;
+    renderPager(ts, res.total, loadCancelled);
+    $$('#table-area [data-edit]').forEach(b => b.onclick = () => {
+      cancelledForm(res.rows.find(x => x.id === +b.dataset.edit));
+    });
+    $$('#table-area [data-del]').forEach(b => b.onclick = () => confirmDelete('确定移除此注销号码吗？', async () => {
+      await api('cancelled/' + b.dataset.del, { method: 'DELETE' }); toast('已删除', 'ok'); loadCancelled();
+    }));
+  }
+}
+
+/* ---------------- reports: 客资上报 ---------------- */
+function renderReports(root) {
+  const editable = can('reports', 'edit');
+  const dis = editable ? '' : ' disabled';
+  let pending = [];
+  root.innerHTML = `<div class="card" style="margin-bottom:16px">
+    <div class="card-head"><h3>上传单据截图凭证</h3><small>支持多张图片 · JPG / PNG / WEBP / GIF · 单张 ≤ 8MB</small></div>
+    <div class="card-body">
+      ${editable ? `<div class="upload-box" id="report-drop">
+        <input type="file" id="report-files" accept="image/*" multiple>
+        <div class="upload-tip">点击选择图片，或将截图拖到这里（可一次选择多张）</div>
+        <div class="thumb-list" id="report-preview"></div>
+      </div>
+      <label class="field" style="margin-top:14px"><span>备注</span><textarea id="report-remark" class="long-text" rows="3" placeholder="填写本次上报的说明或备注…"></textarea></label>
+      <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="report-submit">上传并上报</button></div>`
+        : '<span class="role-tag readonly">只读视图</span>'}
+    </div>
+  </div>
+  <div class="card"><div class="card-head"><h3>上报记录</h3></div>
+    <div class="table-scroll" id="report-table"></div>
+  </div>`;
+  if (!editable) { loadReports(); return; }
+
+  function renderPreview() {
+    $('#report-preview').innerHTML = pending.map((p, i) =>
+      `<div class="thumb"><img src="${p.data}" alt="${esc(p.name)}"><button type="button" data-unpick="${i}" title="移除">×</button></div>`).join('');
+    $$('#report-preview [data-unpick]').forEach(b => b.onclick = () => {
+      pending.splice(+b.dataset.unpick, 1); renderPreview();
+    });
+  }
+  function addFiles(files) {
+    [...files].forEach(f => {
+      if (!/^image\//.test(f.type)) return toast('只能选择图片文件：' + f.name, 'err');
+      if (f.size > 8 * 1024 * 1024) return toast('单张图片不能超过 8MB：' + f.name, 'err');
+      if (pending.length >= 20) return toast('单次最多上传 20 张图片', 'err');
+      const reader = new FileReader();
+      reader.onload = () => { pending.push({ name: f.name, data: String(reader.result) }); renderPreview(); };
+      reader.readAsDataURL(f);
+    });
+  }
+  $('#report-files').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
+  const drop = $('#report-drop');
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('dragover'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('dragover'); addFiles(e.dataTransfer.files); });
+  $('#report-submit').onclick = async () => {
+    if (!pending.length) return toast('请先选择要上传的图片', 'err');
+    const btn = $('#report-submit');
+    btn.disabled = true; btn.textContent = '上传中…';
+    try {
+      const up = await api('uploads', {
+        method: 'POST',
+        body: JSON.stringify({ images: pending.map(p => ({ name: p.name, data: p.data })) }),
+      });
+      await api('reports', {
+        method: 'POST',
+        body: JSON.stringify({ remark: $('#report-remark').value.trim(), files: up.files.map(f => f.name) }),
+      });
+      pending = []; renderPreview(); $('#report-remark').value = '';
+      toast('上报成功', 'ok'); loadReports();
+    } catch (ex) { toast(ex.message, 'err'); }
+    finally { btn.disabled = false; btn.textContent = '上传并上报'; }
+  };
+  loadReports();
+
+  async function loadReports() {
+    const res = await api('reports');
+    $('#report-table').innerHTML = `<table><thead><tr><th style="width:260px">凭证图片</th><th>备注</th><th style="width:100px">审核状态</th><th style="width:150px">上报时间</th><th style="width:160px">操作</th></tr></thead><tbody>
+      ${res.rows.map(r => `<tr data-id="${r.id}">
+        <td><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
+        <td><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}</td>
+        <td>${reviewBadge(r.review_status)}</td>
+        <td class="num muted">${esc(r.created_at)}</td>
+        <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-edit="${r.id}"${dis}>编辑</button><button class="link-btn danger" data-del="${r.id}"${dis}>删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="5" class="empty">暂无上报记录</td></tr>'}
+      </tbody></table>`;
+    $$('#report-table [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
+    $$('#report-table [data-detail]').forEach(b => b.onclick = () => {
+      openReportDetail(res.rows.find(x => x.id === +b.dataset.detail));
+    });
+    $$('#report-table [data-edit]').forEach(b => b.onclick = () => {
+      const r = res.rows.find(x => x.id === +b.dataset.edit);
+      openForm('编辑上报备注', [{ title: '上报信息', fields: [
+        { name: 'remark', label: '备注', value: r.remark, textarea: true },
+      ]}], async (d) => {
+        await api('reports/' + r.id, { method: 'PUT', body: JSON.stringify({ remark: d.remark }) });
+        toast('已更新', 'ok'); loadReports();
+      });
+    });
+    $$('#report-table [data-del]').forEach(b => b.onclick = () => confirmDelete('确定删除这条上报记录及其凭证图片吗？', async () => {
+      await api('reports/' + b.dataset.del, { method: 'DELETE' }); toast('已删除', 'ok'); loadReports();
+    }));
+  }
+}
+
+/* ---------------- review: 客资列表（管理员审核） ---------------- */
+function renderReview(root) {
+  root.innerHTML = `<div class="card">
+    <div class="toolbar">
+      <select id="review-filter" style="width:auto" aria-label="审核状态">
+        <option value="">全部状态</option><option value="pending">待审核</option>
+        <option value="approved">已通过</option><option value="rejected">已驳回</option>
+      </select>
+      <div class="spacer"></div><button class="btn btn-outline btn-sm" id="review-refresh">刷新</button>
+    </div>
+    <div class="table-scroll" id="review-table"></div>
+  </div>`;
+  $('#review-filter').onchange = loadReview;
+  $('#review-refresh').onclick = loadReview;
+  loadReview();
+
+  async function loadReview() {
+    const status = $('#review-filter').value;
+    const res = await api('review' + (status ? '?status=' + encodeURIComponent(status) : ''));
+    $('#review-table').innerHTML = `<table><thead><tr>
+      <th style="width:240px">凭证图片</th><th>备注 / 审核意见</th><th style="width:100px">上报人</th>
+      <th style="width:150px">上报时间</th><th style="width:100px">审核状态</th><th style="width:220px">操作</th>
+    </tr></thead><tbody>
+      ${res.rows.map(r => `<tr data-id="${r.id}">
+        <td><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
+        <td><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}${r.reviewed_by ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(r.reviewed_by)} · ${esc(r.reviewed_at)}</div>` : ''}</td>
+        <td>${esc(r.username)}</td>
+        <td class="num muted">${esc(r.created_at)}</td>
+        <td>${reviewBadge(r.review_status)}</td>
+        <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-review="approved" data-id="${r.id}">通过</button><button class="link-btn danger" data-review="rejected" data-id="${r.id}">驳回</button></td>
+      </tr>`).join('') || '<tr><td colspan="6" class="empty">暂无客资上报记录</td></tr>'}
+      </tbody></table>`;
+    $$('#review-table [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
+    $$('#review-table [data-detail]').forEach(b => b.onclick = () => {
+      openReportDetail(res.rows.find(x => x.id === +b.dataset.detail));
+    });
+    $$('#review-table [data-review]').forEach(b => b.onclick = () => {
+      openReview(res.rows.find(x => x.id === +b.dataset.id), b.dataset.review);
+    });
+  }
+
+  function openReview(row, status) {
+    const approve = status === 'approved';
+    modal(`<div class="modal-head"><h3>${approve ? '审核通过' : '审核驳回'} · ${esc(row.username)} 的上报</h3><button class="icon-btn" data-close>×</button></div>
+      <form id="review-form"><div class="modal-body">
+        <div class="form-section"><h4>上报信息</h4>
+          <div class="detail-grid">
+            <div class="detail-item"><span>上报人</span><strong>${esc(row.username)}</strong></div>
+            <div class="detail-item"><span>上报时间</span><strong>${esc(row.created_at)}</strong></div>
+          </div>
+          <div class="detail-item" style="margin-top:12px"><span>上报备注</span><div style="white-space:pre-wrap;max-height:220px;overflow:auto;line-height:1.7">${esc(row.remark || '—')}</div></div>
+          <div class="report-imgs" style="margin-top:12px">${(row.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('')}</div>
+          <div class="muted" style="font-size:12px;margin-top:8px">当前状态：${reviewBadge(row.review_status)}</div>
+        </div>
+        <label class="field" style="margin:0"><span>审核意见（选填）</span><textarea name="note" class="long-text" rows="3" placeholder="填写审核意见…">${esc(row.review_note || '')}</textarea></label>
+      </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button>
+        <button type="submit" class="btn ${approve ? 'btn-primary' : 'btn-danger'}">确认${approve ? '通过' : '驳回'}</button></div></form>`, 'wide');
+    $$('#review-form [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
+    $('#review-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const note = String(new FormData(e.target).get('note') || '');
+      try {
+        await api('review/' + row.id, { method: 'POST', body: JSON.stringify({ status, note }) });
+        toast('审核已保存', 'ok'); closeModal(); loadReview();
+      } catch (ex) { toast(ex.message, 'err'); }
+    };
+  }
+}
+
+/* ---------------- options ---------------- */
+function renderOptions(root) {
+  const editable = can('options', 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = '<div class="opt-grid" id="opt-grid"><div class="card"><div class="empty">加载中…</div></div></div>';
+  api('options').then(res => {
+    state.options = res.options;
+    const cats = Object.keys(res.options);
+    $('#opt-grid').innerHTML = cats.map(cat => `<div class="card">
+      <div class="card-head"><h3>${esc(cat)}</h3><small>${res.options[cat].length} 项</small></div>
+      <div class="card-body">
+        <div data-chips="${esc(cat)}">${res.options[cat].map(v => `<span class="tag" style="font-size:12px;padding:4px 9px">${esc(v)} <button class="link-btn danger" data-remove="${esc(v)}" title="删除"${dis}>×</button></span>`).join('') || '<span class="muted">暂无选项</span>'}</div>
+        ${editable ? `<div style="display:flex;gap:6px;margin-top:12px"><input data-new="${esc(cat)}" placeholder="新增选项…"><button class="btn btn-primary btn-sm" data-add="${esc(cat)}">添加</button></div>` : ''}
+      </div></div>`).join('');
+    $$('[data-add]').forEach(b => b.onclick = async () => {
+      const cat = b.dataset.add, inp = $(`[data-new="${cat}"]`), val = inp.value.trim();
+      if (!val) return;
+      await api('options', { method: 'POST', body: JSON.stringify({ category: cat, value: val }) });
+      toast('已添加选项', 'ok'); renderOptions(root);
+    });
+    $$('[data-remove]').forEach(a => a.onclick = () => {
+      const cat = a.closest('[data-chips]').dataset.chips;
+      confirmDelete(`确定从「${cat}」中移除「${a.dataset.remove}」吗？`, async () => {
+        await api('options/' + encodeURIComponent(cat) + '/' + encodeURIComponent(a.dataset.remove), { method: 'DELETE' });
+        toast('已移除', 'ok'); renderOptions(root);
+      });
+    });
+  });
+}
+
+/* ---------------- logs ---------------- */
+function renderLogs(root) {
+  const ts = tstate('logs');
+  root.innerHTML = `<div class="card"><div class="toolbar">
+    <input class="search" data-search placeholder="搜索管理员 / 详情…">
+    <select data-filter="action" style="width:auto"><option value="">全部操作</option>
+      ${['登录', '新增', '编辑', '修改状态', '批量修改状态', '删除', '导出', '重置数据', '新增管理员', '编辑管理员', '删除管理员', '新增角色', '编辑角色', '删除角色', '修改密码'].map(v => `<option value="${v}" ${ts.filters.action === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    <div class="spacer"></div><button class="btn btn-outline btn-sm" id="refresh-logs">刷新</button>
+  </div><div class="table-scroll" id="table-area"></div><div id="pager" class="pager"></div></div>`;
+  bindToolbar(root, ts, loadLogs, {});
+  $('#refresh-logs').onclick = loadLogs;
+  loadLogs();
+  async function loadLogs() {
+    const p = new URLSearchParams({ limit: ts.size });
+    if (ts.q) p.set('q', ts.q);
+    const res = await api('logs?' + p.toString());
+    let rows = res.rows;
+    if (ts.filters.action) rows = rows.filter(r => r.action === ts.filters.action);
+    $('#table-area').innerHTML = `<table class="log-table"><thead><tr><th style="width:150px">时间</th><th>管理员</th><th>操作</th><th>对象</th><th>ID</th><th>详情</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td class="num muted">${esc(r.created_at)}</td><td>${esc(r.admin)}</td><td><span class="tag">${esc(r.action)}</span></td>
+      <td>${esc(r.entity)}</td><td class="num muted">${esc(r.entity_id)}</td><td>${esc(r.detail)}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">暂无日志</td></tr>'}
+      </tbody></table>`;
+    $('#pager').innerHTML = `<span>显示最近 ${rows.length} 条记录（最多 200 条）</span>`;
+  }
+}
+
+/* ---------------- organization tree & menu-tree authorization ---------------- */
+const MENU_TREE = [
+  { label: '总览', icon: '◫', children: [
+    { key: 'dashboard', label: '仪表盘', icon: '◫' },
+  ] },
+  { label: '业务数据', icon: '▣', children: [
+    { key: 'devices', label: '设备账号', icon: '▣' },
+    { key: 'sims', label: '手机卡', icon: '▤' },
+    { key: 'wechats', label: '微信号', icon: '◈' },
+    { key: 'notes', label: '备注日志', icon: '✎' },
+    { key: 'cancelled', label: '注销卡', icon: '⊘' },
+  ] },
+  { label: '运营', icon: '◰', children: [
+    { key: 'reports', label: '客资上报', icon: '◰' },
+    { key: 'review', label: '客资列表', icon: '✓' },
+  ] },
+  { label: '系统', icon: '⚙', children: [
+    { key: 'users', label: '组员管理', icon: '♟' },
+    { key: 'options', label: '选项字典', icon: '☷' },
+    { key: 'logs', label: '操作日志', icon: '◷' },
+    { key: 'settings', label: '系统设置', icon: '⚙' },
+  ] },
+];
+const MENU_KEYS = MENU_TREE.flatMap(g => g.children.map(c => c.key));
+function mergeLevel(a, b) {
+  if (b === 'none') return null;
+  if (a === 'edit' || b === 'edit') return 'edit';
+  return a || b || null;
+}
+
+function renderUsers(root) {
+  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
+  Promise.all([api('org'), api('admins'), api('roles')]).then(([orgRes, adminRes, roleRes]) => {
+    const nodes = orgRes.nodes || [];
+    const rows = adminRes.rows || [];
+    const roles = (roleRes.rows || []).filter(r => state.user.is_super || r.code !== 'super_admin');
+    const editable = can('users', 'edit');
+    const dis = editable ? '' : ' disabled';
+    if (!state.orgUi) state.orgUi = { selected: null };
+    if (!state.orgUi.selected || !nodes.some(n => n.id === state.orgUi.selected)) {
+      state.orgUi.selected = nodes.length ? nodes[0].id : null;
+    }
+
+    const nodeById = () => Object.fromEntries(nodes.map(n => [n.id, n]));
+    const roleById = () => Object.fromEntries(roles.map(r => [r.id, r]));
+    const childrenOf = pid => nodes.filter(n => (n.parent_id || null) === pid)
+      .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+    function orgPath(nid) {
+      const byId = nodeById(), chain = [];
+      let cur = nid, guard = 0;
+      while (cur && guard++ < 60) {
+        const n = byId[cur];
+        if (!n) break;
+        chain.unshift(n.name); cur = n.parent_id;
+      }
+      return chain.join(' / ') || '—';
+    }
+    function descendants(nid) {
+      const out = new Set([nid]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        nodes.forEach(n => {
+          if (n.parent_id && out.has(n.parent_id) && !out.has(n.id)) { out.add(n.id); changed = true; }
+        });
+      }
+      return out;
+    }
+    function effectiveOf(nid) {
+      const byId = nodeById(), chain = [], seen = new Set();
+      let cur = nid;
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        const n = byId[cur];
+        if (!n) break;
+        chain.unshift(n); cur = n.parent_id;
+      }
+      const perms = {};
+      chain.forEach(n => {
+        Object.entries(n.permissions || {}).forEach(([k, v]) => {
+          const lv = mergeLevel(perms[k], v);
+          if (lv) perms[k] = lv; else delete perms[k];
+        });
+      });
+      return perms;
+    }
+    function baseOfAdmin(a) {
+      const role = roleById()[a.role_id] || roles.find(r => r.code === 'viewer');
+      if (role && role.code === 'super_admin') return Object.fromEntries(MENU_KEYS.map(k => [k, 'edit']));
+      let perms = {};
+      try { perms = JSON.parse((role?.permissions) || '{}'); } catch (e) { perms = {}; }
+      Object.keys(perms).forEach(k => { if (perms[k] === 'none') delete perms[k]; });
+      const eff = effectiveOf(a.org_id);
+      MENU_KEYS.forEach(k => {
+        const lv = mergeLevel(perms[k], eff[k]);
+        if (lv) perms[k] = lv; else delete perms[k];
+      });
+      return perms;
+    }
+    function permTag(level) {
+      const cls = 'badge badge-static ' + (level === 'edit' ? 'b-normal' : level === 'view' ? 'b-info' : 'b-muted');
+      const label = level === 'edit' ? '可编辑' : level === 'view' ? '只读' : '无权限';
+      return `<span class="${cls}">${label}</span>`;
+    }
+    function rolePerms(role) {
+      if (!role || role.code === 'super_admin') return { all: true };
+      try { return JSON.parse(role.permissions || '{}'); } catch (e) { return {}; }
+    }
+    function roleSummary(role) {
+      const p = rolePerms(role);
+      if (p.all) return '全部菜单与操作权限';
+      const names = MENU_KEYS.filter(k => p[k] === 'edit' || p[k] === 'view')
+        .map(k => PERM_NAMES[k] + (p[k] === 'edit' ? '(编辑)' : ''));
+      return names.length ? names.join('、') : '无菜单权限';
+    }
+    function treeRows(pid, depth) {
+      return childrenOf(pid).map(n => {
+        const active = n.id === state.orgUi.selected;
+        return `<div class="org-node ${active ? 'active' : ''}" data-org="${n.id}" style="padding-left:${10 + depth * 16}px">
+          <span class="org-icon">${depth === 0 ? '▣' : '└'}</span>
+          <span class="org-name" title="${esc(n.description || n.name)}">${esc(n.name)}</span>
+          <span class="org-count">${n.admin_count}人</span>
+          <span class="org-ops">
+            <button class="link-btn" data-org-auth="${n.id}" title="弹出菜单树授权"${dis}>授权</button>
+            <button class="link-btn" data-org-edit="${n.id}" title="编辑组织"${dis}>✎</button>
+            <button class="link-btn danger" data-org-del="${n.id}" title="删除组织"${dis}>×</button>
+          </span>
+        </div>` + treeRows(n.id, depth + 1);
+      }).join('');
+    }
+
+    function paint() {
+      const sel = nodeById()[state.orgUi.selected];
+      const members = rows.filter(a => a.org_id === sel?.id);
+      const memberRows = members.map(a => {
+        const direct = Object.keys(a.direct_permissions || {}).length;
+        const summary = a.is_super ? '<span class="badge badge-static b-purple">全部权限</span>'
+          : MENU_KEYS.filter(k => a.permissions?.[k] === 'edit')
+            .map(k => `<span class="tag">${esc(PERM_NAMES[k])}</span>`).join('');
+        return `<tr>
+          <td><b>${esc(a.username)}</b> ${a.id === state.user.id ? '<span class="tag">当前</span>' : ''}</td>
+          <td><span class="tag">${esc(a.role_name)}</span></td>
+          <td>${summary || '<span class="muted">无编辑权限</span>'}</td>
+          <td>${direct ? `<span class="tag" style="background:#fffbeb;color:#92400e">${direct} 项单独授权</span>` : '<span class="muted">跟随组织/角色</span>'}</td>
+          <td class="num muted">${ts(a.created_at)}</td>
+          <td class="actions"><button class="link-btn" data-admin-auth="${a.id}"${dis}>授权</button><button class="link-btn" data-admin-edit="${a.id}"${dis}>编辑</button>${a.id === state.user.id ? '' : `<button class="link-btn danger" data-admin-del="${a.id}"${dis}>删除</button>`}</td>
+        </tr>`;
+      }).join('');
+      root.innerHTML = `<div class="org-layout">
+        <div class="card"><div class="card-head"><h3>组织树</h3>${editable ? '<button class="btn btn-primary btn-sm" id="add-org">+ 新增组织</button>' : ''}</div>
+          <div class="org-tree">${treeRows(null, 0) || '<div class="empty">暂无组织节点</div>'}</div>
+          <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">点「授权」弹出菜单树设置本级权限，下级组织可单独设置；成员权限由所属组织与角色共同决定。</div>
+        </div>
+        <div class="card">${sel ? `<div class="card-head"><div><h3>${esc(sel.name)} · 组员</h3><small>${esc(orgPath(sel.id))}${sel.description ? ' · ' + esc(sel.description) : ''}</small></div>
+            ${editable ? '<button class="btn btn-primary btn-sm" id="add-admin">+ 添加组员</button>' : ''}</div>
+          <div class="table-scroll"><table><thead><tr>
+            <th>登录账号</th><th>角色</th><th>可编辑菜单</th><th>授权方式</th><th>创建时间</th><th>操作</th>
+          </tr></thead><tbody>${memberRows || '<tr><td colspan="6" class="empty">该组织暂无组员</td></tr>'}</tbody></table></div>
+          <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">点「授权」弹出菜单树，可为单个组员设置「全部 / 只读 / 屏蔽」，未改动的菜单跟随组织与角色。</div>
+        </div>` : '<div class="empty">请在左侧选择组织节点</div>'}</div>
+      </div>`;
+      bindEvents();
+    }
+
+    function reload() {
+      Promise.all([api('org'), api('admins'), api('roles')]).then(([o, a, r]) => {
+        nodes.splice(0, nodes.length, ...(o.nodes || []));
+        rows.splice(0, rows.length, ...(a.rows || []));
+        roles.splice(0, roles.length, ...((r.rows || []).filter(x => state.user.is_super || x.code !== 'super_admin')));
+        if (!nodes.some(n => n.id === state.orgUi.selected)) state.orgUi.selected = nodes[0]?.id || null;
+        paint();
+      }).catch(e => toast(e.message, 'err'));
+    }
+
+    function orgSelectHtml(selected, allowEmpty, excludeId, fieldName = 'parent_id') {
+      const excluded = excludeId ? descendants(excludeId) : new Set();
+      const opts = nodes.filter(n => !excluded.has(n.id)).map(n =>
+        `<option value="${n.id}" ${selected === n.id ? 'selected' : ''}>${esc(orgPath(n.id))}</option>`).join('');
+      return `<select name="${fieldName}">${allowEmpty ? `<option value="" ${!selected ? 'selected' : ''}>顶层组织</option>` : ''}${opts}</select>`;
+    }
+    function openOrgForm(node, defaultParent) {
+      modal(`<div class="modal-head"><h3>${node ? '编辑组织：' + esc(node.name) : '新增组织'}</h3><button class="icon-btn" data-close>×</button></div>
+        <form id="org-form"><div class="modal-body">
+          <label class="field"><span>组织名称</span><textarea name="name" class="short-text" rows="1" required>${esc(node?.name || '')}</textarea></label>
+          <label class="field"><span>上级组织</span>${orgSelectHtml(node ? node.parent_id : defaultParent, true, node?.id)}</label>
+          <label class="field"><span>说明</span><textarea name="description" class="long-text" rows="3" placeholder="该组织负责的业务范围">${esc(node?.description || '')}</textarea></label>
+        </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`, 'narrow');
+      $$('#org-form textarea').forEach(ta => ta.addEventListener('keydown', e => {
+        if (e.key !== 'Enter') return;
+        if (ta.classList.contains('short-text') || e.ctrlKey || e.metaKey) { e.preventDefault(); $('#org-form').requestSubmit(); }
+      }));
+      $('#org-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const body = { name: fd.get('name'), description: fd.get('description'), parent_id: fd.get('parent_id') ? +fd.get('parent_id') : null };
+        try {
+          if (node) await api('org/' + node.id, { method: 'PUT', body: JSON.stringify(body) });
+          else {
+            const r = await api('org', { method: 'POST', body: JSON.stringify(body) });
+            state.orgUi.selected = r.id;
+          }
+          toast('组织已保存', 'ok'); closeModal(); reload();
+        } catch (ex) { toast(ex.message, 'err'); }
+      };
+    }
+
+    function openMemberForm(admin) {
+      const defaultRole = roles.find(r => r.code === 'operator') || roles.find(r => r.code !== 'super_admin') || roles[0];
+      const roleOptions = roles.map(r => `<option value="${r.id}" ${admin ? (admin.role_id === r.id ? 'selected' : '') : (defaultRole && r.id === defaultRole.id ? 'selected' : '')}>${esc(r.name)}${r.code === 'super_admin' ? '（全部权限）' : ''}</option>`).join('');
+      const curPw = admin && state.user.is_super
+        ? `<div class="detail-item" style="margin-bottom:18px"><span>当前密码（仅超级管理员可见）</span><div style="font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all">${admin.plain_password ? esc(admin.plain_password) : '<span class="muted">历史密码无明文记录，可在下方直接重置</span>'}</div></div>`
+        : '';
+      modal(`<div class="modal-head"><h3>${admin ? '编辑组员：' + esc(admin.username) : '添加组员'}</h3><button class="icon-btn" data-close>×</button></div>
+        <form id="member-form"><div class="modal-body">
+          ${admin ? '' : '<label class="field"><span>登录账号</span><textarea name="username" class="short-text" rows="1" required placeholder="至少 2 位"></textarea></label>'}
+          ${curPw}
+          <label class="field"><span>${admin ? '重置密码（至少 6 位，留空则不修改）' : '登录密码（至少 6 位）'}</span><input type="password" name="password" ${admin ? '' : 'required'}></label>
+          <label class="field"><span>角色</span><select name="role_id">${roleOptions}</select></label>
+          <label class="field"><span>所属组织</span>${orgSelectHtml(admin ? admin.org_id : state.orgUi.selected, false, null, 'org_id')}</label>
+          <div class="detail-item" style="margin-bottom:0"><span>角色权限预览</span><div id="role-perm-preview" class="muted" style="font-size:12px;line-height:1.7"></div></div>
+        </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`, 'narrow');
+      const preview = () => {
+        const r = roleById()[+$('#member-form [name=role_id]').value];
+        $('#role-perm-preview').textContent = roleSummary(r);
+      };
+      $('#member-form [name=role_id]').onchange = preview;
+      const usernameField = $('#member-form [name=username]');
+      if (usernameField) usernameField.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); $('#member-form').requestSubmit(); }
+      });
+      preview();
+      $('#member-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const body = { org_id: +fd.get('org_id'), role_id: +fd.get('role_id'), password: fd.get('password') || '' };
+        try {
+          if (admin) await api('admins/' + admin.id, { method: 'PUT', body: JSON.stringify(body) });
+          else await api('admins', { method: 'POST', body: JSON.stringify({ username: fd.get('username'), ...body }) });
+          toast('组员已保存', 'ok'); closeModal(); reload();
+        } catch (ex) { toast(ex.message, 'err'); }
+      };
+    }
+
+    function openAuthModal(target) {
+      const isOrg = target.kind === 'org';
+      const subject = isOrg ? target.node.name : target.admin.username;
+      const effMap = isOrg ? effectiveOf(target.node.id) : (target.admin.permissions || {});
+      const inheritMap = isOrg ? effectiveOf(target.node.parent_id) : baseOfAdmin(target.admin);
+      const values = {};
+      MENU_KEYS.forEach(k => { values[k] = effMap[k] || 'none'; });
+      const opts = [['edit', '全部'], ['view', '只读'], ['none', '屏蔽']];
+      const collapsed = new Set();
+      const locked = !isOrg && target.admin.is_super;
+
+      function segHtml(keys) {
+        const vals = keys.map(k => values[k]);
+        const same = vals.every(v => v === vals[0]);
+        return `<div class="seg">${opts.map(([v, label]) =>
+          `<button type="button" data-set="${v}" data-keys="${esc(keys.join(','))}" class="${same && vals[0] === v ? 'on' : ''}" ${locked ? 'disabled' : ''}>${label}</button>`).join('')}</div>`;
+      }
+      function treeHtml() {
+        return MENU_TREE.map((g, gi) => {
+          const keys = g.children.map(c => c.key);
+          const isCollapsed = collapsed.has(gi);
+          return `<div class="menu-group">
+            <div class="menu-row menu-group-row">
+              <button type="button" class="menu-caret" data-toggle="${gi}">${isCollapsed ? '▸' : '▾'}</button>
+              <span class="menu-icon">${g.icon}</span><span class="menu-label">${esc(g.label)}</span>
+              <span class="menu-eff muted">批量设置</span>
+              ${segHtml(keys)}
+            </div>
+            ${isCollapsed ? '' : g.children.map(c => `<div class="menu-row menu-leaf">
+              <span class="menu-caret"></span><span class="menu-icon">${c.icon}</span>
+              <span class="menu-label">${esc(c.label)}</span>
+              ${segHtml([c.key])}
+            </div>`).join('')}
+          </div>`;
+        }).join('');
+      }
+      modal(`<div class="modal-head"><div><h3>菜单授权 · ${esc(subject)}</h3>
+          <small class="muted" style="font-size:12px">${locked ? '超级管理员始终拥有全部菜单权限' : (isOrg ? '设置该组织每个菜单的权限，未改动的菜单跟随上级' : '设置该组员每个菜单的权限，未改动的菜单跟随组织与角色')}</small>
+        </div><button class="icon-btn" data-close>×</button></div>
+        <div class="modal-body"><div class="menu-tree" id="menu-tree">${treeHtml()}</div></div>
+        <div class="modal-foot" style="justify-content:flex-start">
+          ${editable && !locked ? `<button type="button" class="btn btn-outline btn-sm" id="auth-clear">${isOrg ? '清空本级授权' : '清空单独授权'}</button>` : ''}
+          <div class="spacer"></div><button type="button" class="btn btn-outline" data-close>${editable ? '取消' : '关闭'}</button>
+          ${editable && !locked ? '<button type="button" class="btn btn-primary" id="auth-save">保存授权</button>' : ''}
+        </div>`, 'wide');
+      function bindSeg() {
+        $$('#menu-tree [data-toggle]').forEach(b => b.onclick = () => {
+          const gi = +b.dataset.toggle;
+          collapsed.has(gi) ? collapsed.delete(gi) : collapsed.add(gi);
+          refresh();
+        });
+        $$('#menu-tree [data-set]').forEach(b => b.onclick = () => {
+          b.dataset.keys.split(',').forEach(k => { values[k] = b.dataset.set; });
+          refresh();
+        });
+      }
+      function refresh() { $('#menu-tree').innerHTML = treeHtml(); bindSeg(); }
+      bindSeg();
+      if ($('#auth-clear')) $('#auth-clear').onclick = async () => {
+        try {
+          const path = isOrg ? 'org/' + target.node.id + '/permissions' : 'admins/' + target.admin.id + '/permissions';
+          await api(path, { method: 'PUT', body: JSON.stringify({ permissions: {} }) });
+          toast('已清空授权', 'ok'); closeModal(); reload();
+        } catch (ex) { toast(ex.message, 'err'); }
+      };
+      if ($('#auth-save')) $('#auth-save').onclick = async () => {
+        const permissions = {};
+        MENU_KEYS.forEach(k => {
+          if (values[k] !== (inheritMap[k] || 'none')) permissions[k] = values[k];
+        });
+        try {
+          if (isOrg) await api('org/' + target.node.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions }) });
+          else await api('admins/' + target.admin.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions }) });
+          toast('菜单授权已保存', 'ok'); closeModal(); reload();
+        } catch (ex) { toast(ex.message, 'err'); }
+      };
+    }
+
+    function bindEvents() {
+      $$('.org-node', root).forEach(el => el.onclick = (e) => {
+        if (e.target.closest('[data-org-auth], [data-org-edit], [data-org-del]')) return;
+        state.orgUi.selected = +el.dataset.org; paint();
+      });
+      $$('[data-org-auth]', root).forEach(b => b.onclick = (e) => {
+        e.stopPropagation(); openAuthModal({ kind: 'org', node: nodeById()[+b.dataset.orgAuth] });
+      });
+      $$('[data-org-edit]', root).forEach(b => b.onclick = (e) => {
+        e.stopPropagation(); openOrgForm(nodeById()[+b.dataset.orgEdit]);
+      });
+      $$('[data-org-del]', root).forEach(b => b.onclick = (e) => {
+        e.stopPropagation();
+        const n = nodeById()[+b.dataset.orgDel];
+        confirmDelete(`确定删除组织「${n.name}」吗？`, async () => {
+          await api('org/' + n.id, { method: 'DELETE' });
+          state.orgUi.selected = null; toast('组织已删除', 'ok'); reload();
+        });
+      });
+      if ($('#add-org', root)) $('#add-org', root).onclick = () => openOrgForm(null, state.orgUi.selected);
+      if ($('#add-admin', root)) $('#add-admin', root).onclick = () => openMemberForm(null);
+      $$('[data-admin-auth]', root).forEach(b => b.onclick = () => openAuthModal({ kind: 'admin', admin: rows.find(a => a.id === +b.dataset.adminAuth) }));
+      $$('[data-admin-edit]', root).forEach(b => b.onclick = () => openMemberForm(rows.find(a => a.id === +b.dataset.adminEdit)));
+      $$('[data-admin-del]', root).forEach(b => b.onclick = () => {
+        const a = rows.find(x => x.id === +b.dataset.adminDel);
+        confirmDelete(`确定删除组员「${a.username}」吗？`, async () => {
+          await api('admins/' + a.id, { method: 'DELETE' });
+          toast('已删除', 'ok'); reload();
+        });
+      });
+    }
+    paint();
+  }).catch(e => toast(e.message, 'err'));
+}
+
+/* ---------------- settings ---------------- */
+function renderSettings(root) {
+  root.innerHTML = `<div class="dash-grid">
+    <div class="card"><div class="card-head"><h3>修改登录密码</h3></div><div class="card-body">
+      <form id="pw-form">
+        <label class="field"><span>原密码</span><input type="password" name="old_password" required></label>
+        <label class="field"><span>新密码（至少 6 位）</span><input type="password" name="new_password" required></label>
+        <label class="field"><span>确认新密码</span><input type="password" name="confirm" required></label>
+        <button class="btn btn-primary" type="submit">保存新密码</button>
+      </form>
+    </div></div>
+    ${can('settings', 'edit') ? `<div class="card"><div class="card-head"><h3 style="color:#b91c1c">数据维护</h3></div><div class="card-body">
+      <p class="muted" style="font-size:13px">将清空当前所有业务数据，并从初始 Excel 表格《网络部设备信息登记.xlsx》重新导入。操作不可撤销。</p>
+      <div style="display:flex;gap:8px;max-width:420px"><input id="reset-confirm" placeholder="输入 RESET 以确认"><button class="btn btn-danger btn-sm" id="reset-btn">恢复初始数据</button></div>
+    </div></div>` : ''}
+  </div>`;
+  $('#pw-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const d = Object.fromEntries(new FormData(e.target));
+    if (d.new_password !== d.confirm) return toast('两次输入的新密码不一致', 'err');
+    await api('settings/password', { method: 'POST', body: JSON.stringify({ old_password: d.old_password, new_password: d.new_password }) });
+    e.target.reset(); toast('密码已修改，请妥善保管', 'ok');
+  };
+  if ($('#reset-btn')) $('#reset-btn').onclick = async () => {
+    if ($('#reset-confirm').value.trim() !== 'RESET') return toast('请输入 RESET 确认', 'err');
+    await api('reset', { method: 'POST', body: JSON.stringify({ confirm: 'RESET' }) });
+    toast('数据已恢复为初始 Excel 数据', 'ok'); $('#reset-confirm').value = '';
+  };
+}
+
+start();
