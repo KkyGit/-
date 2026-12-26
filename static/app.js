@@ -7,46 +7,115 @@ const VIEW_TITLES = {
   notes: ['备注日志', '设备与卡务动态'], cancelled: ['注销卡', '已注销号码'],
   reports: ['客资上报', '单据截图与凭证上传'], review: ['客资列表', '全部客资上报审核'],
   leads: ['客资信息', '现存客资台账'], lookup: ['客资查询', '按 uid 或联系方式核查客资'],
+  employees: ['人员管理', '公司部门树与人员档案'],
   options: ['选项字典', '下拉选项与状态词典'], logs: ['操作日志', '管理员变更记录'],
-  users: ['组员管理', '唯一组织与组员权限'], settings: ['系统设置', '密码与数据维护'],
+  users: ['账号管理', '后台账号与独立菜单授权'],
+  trash: ['回收站', '已删除业务台账，可恢复或彻底删除'],
 };
 const PERM_NAMES = {
   dashboard: '仪表盘', devices: '设备账号', sims: '手机卡', wechats: '微信号',
   notes: '备注日志', cancelled: '注销卡', options: '选项字典',
   reports: '客资上报', review: '客资列表', leads: '客资信息', lookup: '客资查询',
-  logs: '操作日志', settings: '系统设置', users: '组员管理',
+  employees: '人员管理', logs: '操作日志', users: '账号管理', trash: '回收站',
 };
 const state = { user: null, options: {}, view: 'dashboard', tableState: {}, revealed: new Set() };
 const TOKEN_KEY = 'account_admin_token';
 const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } };
 const setToken = (v) => { try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch (e) {} };
 
+let lastToast = { key: '', at: 0 };
 function toast(msg, type = '') {
+  const text = String(msg || '操作失败');
+  const key = type + '|' + text;
+  const t = Date.now();
+  if (key === lastToast.key && t - lastToast.at < 900) return;
+  lastToast = { key, at: t };
+  const root = $('#toast-root');
+  if (!root) return;
+  while (root.children.length >= 4) root.firstElementChild.remove();
   const el = document.createElement('div');
   el.className = 'toast ' + type;
-  el.textContent = msg;
-  $('#toast-root').appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  el.textContent = text;
+  el.setAttribute('role', type === 'err' ? 'alert' : 'status');
+  root.appendChild(el);
+  setTimeout(() => el.remove(), type === 'err' ? 4200 : 3000);
+}
+async function withBusy(btn, busyText, task) {
+  if (!btn || btn.disabled) return;
+  const html = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = busyText;
+  try { return await task(); }
+  finally { if (btn.isConnected) { btn.disabled = false; btn.innerHTML = html; } }
+}
+const STATUS_TEXT = {
+  400: '请求参数有误，请检查后重试',
+  401: '登录已过期，请重新登录',
+  403: '没有权限执行此操作',
+  404: '请求的内容不存在或已被删除',
+  405: '当前操作不被支持',
+  409: '数据冲突，请刷新后重试',
+  413: '上传内容过大',
+  429: '操作过于频繁，请稍后再试',
+  500: '服务器处理失败，请稍后重试',
+  502: '服务暂时不可用，请稍后重试',
+  503: '服务维护中，请稍后重试',
+  504: '请求超时，请稍后重试',
+};
+function httpErrorMessage(status, data) {
+  const serverMsg = data && typeof data.error === 'string' ? data.error.trim() : '';
+  if (serverMsg && !/^服务器内部错误|Internal Server Error/i.test(serverMsg)) return serverMsg;
+  return STATUS_TEXT[status] || (status >= 500 ? `服务器异常（${status}），请稍后重试` : `请求失败（${status}）`);
 }
 async function api(path, opts = {}) {
+  const { silent, timeout, ...fetchOpts } = opts;
   const headers = { 'Content-Type': 'application/json' };
   const token = getToken();
   if (token) headers.Authorization = 'Bearer ' + token;
-  const res = await fetch('/api/' + path, {
-    credentials: 'same-origin',
-    ...opts,
-    headers: { ...headers, ...(opts.headers || {}) },
-  });
-  let data = {};
-  try { data = await res.json(); } catch (e) {}
-  if (res.status === 401) {
-    const msg = path === 'login' ? (data.error || '账号或密码错误') : '登录已过期';
-    setToken(''); state.user = null; $('#app-view').classList.add('hidden'); $('#login-view').classList.remove('hidden');
-    throw new Error(msg);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout || (path === 'uploads' ? 120000 : 30000));
+  let res, data = {};
+  try {
+    res = await fetch('/api/' + path, {
+      credentials: 'same-origin',
+      ...fetchOpts,
+      signal: ctrl.signal,
+      headers: { ...headers, ...(fetchOpts.headers || {}) },
+    });
+    const text = await res.text();
+    try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
+  } catch (ex) {
+    clearTimeout(timer);
+    const msg = ex.name === 'AbortError' ? '请求超时，请稍后重试' : '网络连接失败，请检查后台服务是否正常运行';
+    if (!silent) toast(msg, 'err');
+    const err = new Error(msg); err.status = 0; throw err;
   }
-  if (!res.ok || data.ok === false) throw new Error(data.error || '请求失败');
+  clearTimeout(timer);
+  if (res.status === 401) {
+    const msg = path === 'login' ? (data.error || '账号或密码错误') : '登录已过期，请重新登录';
+    setToken(''); state.user = null; showLogin();
+    if (!silent) toast(msg, 'err');
+    const err = new Error(msg); err.status = 401; throw err;
+  }
+  if (!res.ok || data.ok === false) {
+    const status = res.ok ? 400 : res.status;
+    const msg = httpErrorMessage(status, data);
+    if (!silent) toast(msg, 'err');
+    const err = new Error(msg); err.status = status; throw err;
+  }
   return data;
 }
+window.addEventListener('unhandledrejection', (e) => {
+  const msg = e.reason?.message || '请求失败，请稍后重试';
+  toast(msg, 'err');
+  const root = $('#view-root');
+  if (root && /加载中…/.test(root.innerHTML)) {
+    root.innerHTML = `<div class="card"><div class="empty">加载失败：${esc(msg)}</div>
+      <div style="text-align:center;margin-top:12px"><button class="btn btn-primary btn-sm" id="retry-load">重新加载</button></div></div>`;
+    $('#retry-load').onclick = () => renderView(state.view);
+  }
+  e.preventDefault();
+});
 function statusClass(v) {
   const s = String(v || '');
   if (!s || s === '无') return 'b-muted';
@@ -59,7 +128,7 @@ function statusClass(v) {
 }
 function can(key, level = 'view') {
   const p = state.user?.permissions?.[key];
-  return !!p && (level !== 'edit' || p === 'edit');
+  return !!p && p !== 'none' && (level !== 'edit' || p === 'edit');
 }
 function canAnyEdit() {
   return Object.values(state.user?.permissions || {}).some(v => v === 'edit');
@@ -85,6 +154,8 @@ function openReportDetail(row) {
         <div class="detail-item"><span>上报时间</span><strong>${esc(row.created_at)}</strong></div>
         <div class="detail-item"><span>审核状态</span><strong>${reviewBadge(row.review_status)}</strong></div>
         <div class="detail-item"><span>审核人 / 时间</span><strong>${row.reviewed_by ? esc(row.reviewed_by + ' · ' + row.reviewed_at) : '—'}</strong></div>
+        <div class="detail-item"><span>分派给</span><strong>${row.assigned_to ? esc(row.assigned_to) : '—'}</strong></div>
+        <div class="detail-item"><span>分派人 / 时间</span><strong>${row.assigned_by ? esc(row.assigned_by + ' · ' + row.assigned_at) : '—'}</strong></div>
       </div></div>
       <div class="form-section"><h4>上报备注</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(row.remark || '—')}</div></div>
       <div class="form-section"><h4>审核意见</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(row.review_note || '—')}</div></div>
@@ -155,34 +226,134 @@ $('#login-form').addEventListener('submit', async (e) => {
     setToken(data.token || '');
     state.user = data.user;
     $('#login-pass').value = '';
-    await enterApp();
+    toast('登录成功', 'ok');
+    try { await enterApp(); } catch (ex) { toast(ex.message, 'err'); }
   } catch (ex) {
     err.textContent = ex.message;
     err.classList.add('show');
   }
 });
-$('#logout-btn').addEventListener('click', async () => {
-  try { await api('logout', { method: 'POST' }); } catch (e) {}
-  setToken('');
-  state.user = null;
+function closeUserMenu() { $('#user-dropdown').classList.add('hidden'); }
+function closeNotifPanel() { $('#notif-panel').classList.add('hidden'); }
+function showLogin() {
+  const err = $('#login-error');
+  err.textContent = '';
+  err.classList.remove('show');
+  closeUserMenu();
+  closeNotifPanel();
+  $('#notif-badge').classList.add('hidden');
+  $('#notif-list').innerHTML = '';
   $('#app-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
+}
+let notifRows = [];
+async function loadNotifications() {
+  if (!state.user) return;
+  try {
+    const res = await api('notifications', { silent: true });
+    notifRows = res.rows || [];
+    const badge = $('#notif-badge');
+    badge.textContent = res.unread > 99 ? '99+' : String(res.unread || 0);
+    badge.classList.toggle('hidden', !res.unread);
+    $('#notif-list').innerHTML = notifRows.length ? notifRows.map(n =>
+      `<button type="button" class="notif-item ${n.is_read ? '' : 'unread'}" data-notif="${n.id}">
+        <div class="notif-item-title">${esc(n.title)}</div>
+        ${n.content ? `<div class="notif-item-body">${esc(n.content)}</div>` : ''}
+        <div class="notif-item-time">${esc(n.created_at)}</div>
+      </button>`).join('') : '<div class="notif-empty">暂无消息通知</div>';
+    $$('#notif-list [data-notif]').forEach(b => b.onclick = () => openNotification(+b.dataset.notif));
+  } catch (e) {}
+}
+async function openNotification(id) {
+  closeNotifPanel();
+  const n = notifRows.find(x => x.id === id);
+  if (!n) return;
+  try {
+    await api('notifications/read', { method: 'POST', body: JSON.stringify({ id }) });
+    n.is_read = 1;
+    loadNotifications();
+    if (!n.report_id) return toast('该消息没有关联上报记录', 'err');
+    const res = state.user.is_super ? await api('review') : await api('reports');
+    const row = (res.rows || []).find(x => x.id === n.report_id);
+    if (!row) return toast('该上报记录已不存在或已删除', 'err');
+    openReportDetail(row);
+  } catch (ex) { toast(ex.message, 'err'); }
+}
+$('#notif-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  closeUserMenu();
+  if ($('#notif-panel').classList.toggle('hidden')) return;
+  loadNotifications();
 });
-$('#mobile-menu').addEventListener('click', () => $('#nav').classList.toggle('open'));
+$('#notif-read-all').addEventListener('click', async () => {
+  try {
+    await api('notifications/read-all', { method: 'POST' });
+    toast('已全部标为已读', 'ok'); loadNotifications();
+  } catch (ex) { toast(ex.message, 'err'); }
+});
+$('#avatar-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  closeNotifPanel();
+  $('#user-dropdown').classList.toggle('hidden');
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#user-menu')) closeUserMenu();
+  if (!e.target.closest('#notif-menu')) closeNotifPanel();
+});
+setInterval(() => { if (state.user) loadNotifications(); }, 10000);
+$('#logout-btn').addEventListener('click', async () => {
+  closeUserMenu();
+  try { await api('logout', { method: 'POST', silent: true }); } catch (e) {}
+  setToken('');
+  state.user = null;
+  showLogin();
+  toast('已退出登录', 'ok');
+});
+$('#change-pw-btn').addEventListener('click', () => {
+  closeUserMenu();
+  openChangePasswordModal();
+});
+function openChangePasswordModal() {
+  modal(`<div class="modal-head"><h3>修改登录密码</h3><button class="icon-btn" data-close>×</button></div>
+    <form id="pw-form"><div class="modal-body">
+      <label class="field"><span>原密码 *</span><input type="password" name="old_password" required autocomplete="current-password"></label>
+      <div class="muted" style="font-size:12px;margin:-8px 0 14px">忘记原密码？请联系管理员在「账号管理」中为你重置，无法自行跳过。</div>
+      <label class="field"><span>新密码（至少 6 位）</span><input type="password" name="new_password" required autocomplete="new-password"></label>
+      <label class="field"><span>确认新密码</span><input type="password" name="confirm" required autocomplete="new-password"></label>
+    </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存新密码</button></div></form>`, 'narrow');
+  $('#pw-form').onsubmit = (e) => {
+    e.preventDefault();
+    const d = Object.fromEntries(new FormData(e.target));
+    if (d.new_password.length < 6) return toast('新密码至少 6 位', 'err');
+    if (d.new_password === d.old_password) return toast('新密码不能与原密码相同', 'err');
+    if (d.new_password !== d.confirm) return toast('两次输入的新密码不一致', 'err');
+    return withBusy($('#pw-form button[type=submit]'), '保存中…', async () => {
+      await api('settings/password', { method: 'POST', body: JSON.stringify({ old_password: d.old_password, new_password: d.new_password }) });
+      toast('密码已修改，请妥善保管', 'ok'); closeModal();
+    });
+  };
+}
+$('#mobile-menu').addEventListener('click', () => $('.sidebar').classList.toggle('open'));
 $('#nav').addEventListener('click', (e) => {
   const a = e.target.closest('.nav-item');
-  if (a) $('#nav').classList.remove('open');
+  if (a) $('.sidebar').classList.remove('open');
 });
 
 async function enterApp() {
   const boot = await api('bootstrap');
   state.user = boot.user;
   state.options = boot.options;
-  $('#admin-chip').textContent = '👤 ' + boot.user.username;
+  $('#admin-chip').textContent = boot.user.username;
+  $('#avatar-char').textContent = (boot.user.username || '?').slice(0, 1).toUpperCase();
+  $('#user-drop-name').textContent = boot.user.username;
   $('#role-tag').textContent = boot.user.role_name || '未分配角色';
   $('#role-tag').classList.toggle('readonly', !canAnyEdit());
-  $$('.nav-item').forEach(a => a.classList.toggle('hidden',
-    !can(a.dataset.view) || ((a.dataset.view === 'review' || a.dataset.view === 'leads') && !state.user.is_super)));
+  $$('.nav-item').forEach(a => {
+    const v = a.dataset.view;
+    const show = v === 'trash' ? !!state.user.is_super
+      : can(v) && !((v === 'review' || v === 'leads') && !state.user.is_super);
+    a.classList.toggle('hidden', !show);
+  });
   $$('.nav-group').forEach(g => {
     let next = g.nextElementSibling, visible = false;
     while (next && !next.classList.contains('nav-group')) {
@@ -191,20 +362,23 @@ async function enterApp() {
     }
     g.classList.toggle('hidden', !visible);
   });
-  const exportBtn = $('.topbar-right [href="/api/export/xlsx"]');
-  if (exportBtn) exportBtn.classList.toggle('hidden', !canAnyEdit());
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
-  const dash = await api('dashboard').catch(() => null);
-  $('#nav-count-devices').textContent = dash.data.devices;
-  $('#nav-count-sims').textContent = dash.data.sims;
-  $('#nav-count-wechats').textContent = dash.data.wechats;
+  const dash = can('dashboard') ? await api('dashboard', { silent: true }).catch(() => null) : null;
+  $('#nav-count-devices').textContent = dash?.data?.devices ?? '';
+  $('#nav-count-sims').textContent = dash?.data?.sims ?? '';
+  $('#nav-count-wechats').textContent = dash?.data?.wechats ?? '';
+  if (state.user.is_super) {
+    const tr = await api('trash', { silent: true }).catch(() => null);
+    $('#nav-count-trash').textContent = tr ? (Object.values(tr.counts || {}).reduce((a, b) => a + b, 0) || '') : '';
+  }
+  loadNotifications();
   const hash = location.hash.replace('#', '');
   renderView(VIEW_TITLES[hash] ? hash : 'dashboard');
 }
 async function start() {
   try {
-    const me = await api('me');
+    const me = await api('me', { silent: true });
     if (me.user) {
       state.user = me.user;
       await enterApp();
@@ -213,8 +387,7 @@ async function start() {
   } catch (e) {}
   setToken('');
   state.user = null;
-  $('#app-view').classList.add('hidden');
-  $('#login-view').classList.remove('hidden');
+  showLogin();
 }
 window.addEventListener('hashchange', () => {
   if (!state.user) return;
@@ -224,7 +397,7 @@ window.addEventListener('hashchange', () => {
 
 /* ---------------- router ---------------- */
 function renderView(name) {
-  if (!VIEW_TITLES[name] || !can(name)) {
+  if (!VIEW_TITLES[name] || (name === 'trash' ? !state.user?.is_super : !can(name))) {
     const first = Object.keys(VIEW_TITLES).find(k => can(k));
     if (!first) {
       $('#view-root').innerHTML = '<div class="card"><div class="empty">当前账号未分配任何菜单权限，请联系超级管理员。</div></div>';
@@ -244,7 +417,8 @@ function renderView(name) {
     dashboard: renderDashboard, devices: renderDevices, sims: renderSims,
     wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
     reports: renderReports, review: renderReview, leads: renderLeads, lookup: renderLookup,
-    options: renderOptions, logs: renderLogs, users: renderUsers, settings: renderSettings,
+    employees: renderEmployees, options: renderOptions, logs: renderLogs, users: renderUsers,
+    trash: renderTrash,
   }[name];
   fn(root);
 }
@@ -382,9 +556,10 @@ function openStatusPopover(anchor, cfg) {
   pop.innerHTML = `<h4>${esc(cfg.title)}</h4>
     <div class="pop-chips">${cfg.options.map(v => `<span class="chip ${v === cfg.current ? 'active' : ''}" data-v="${esc(v)}">${esc(v)}</span>`).join('')}</div>`;
   $('#popover-root').appendChild(pop);
-  pop.querySelectorAll('.chip').forEach(c => c.addEventListener('click', async () => {
+  const chips = $$('.chip', pop);
+  chips.forEach(c => c.addEventListener('click', () => withBusy(c, '保存中…', async () => {
     try { await cfg.onSave(c.dataset.v); closePopover(); } catch (e) { toast(e.message, 'err'); }
-  }));
+  })));
   const r = anchor.getBoundingClientRect();
   pop.style.left = Math.min(Math.max(8, r.left), window.innerWidth - 275) + 'px';
   pop.style.top = Math.min(r.bottom + 6, window.innerHeight - 220) + 'px';
@@ -402,11 +577,13 @@ function modal(html, wide = '') {
   $$('[data-close]').forEach(b => b.addEventListener('click', closeModal));
 }
 function closeModal() { $('#modal-root').innerHTML = ''; }
-function confirmDelete(text, onConfirm) {
+function confirmDelete(text, onConfirm, hint = '删除操作会记入日志；业务台账可在「回收站」恢复。') {
   modal(`<div class="modal-head"><h3>确认删除</h3><button class="icon-btn" data-close>×</button></div>
-    <div class="modal-body"><p>${esc(text)}</p><p class="muted" style="font-size:12px">删除后不可恢复，操作会记入日志。</p></div>
+    <div class="modal-body"><p>${esc(text)}</p><p class="muted" style="font-size:12px">${esc(hint)}</p></div>
     <div class="modal-foot"><button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirm-del">确认删除</button></div>`, 'narrow');
-  $('#confirm-del').onclick = async () => { try { await onConfirm(); closeModal(); } catch (e) { toast(e.message, 'err'); } };
+  $('#confirm-del').onclick = () => withBusy($('#confirm-del'), '删除中…', async () => {
+    try { await onConfirm(); closeModal(); } catch (e) { toast(e.message, 'err'); }
+  });
 }
 function openForm(title, sections, onSubmit) {
   const body = sections.map(sec => `<div class="form-section"><h4>${esc(sec.title)}</h4>
@@ -421,12 +598,14 @@ function openForm(title, sections, onSubmit) {
       $('#entity-form').requestSubmit();
     }
   }));
-  $('#entity-form').onsubmit = async (e) => {
+  $('#entity-form').onsubmit = (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const data = {};
     fd.forEach((v, k) => data[k] = String(v).trim());
-    try { await onSubmit(data); closeModal(); } catch (ex) { toast(ex.message, 'err'); }
+    return withBusy($('#entity-form button[type=submit]'), '保存中…', async () => {
+      try { await onSubmit(data); closeModal(); } catch (ex) { toast(ex.message, 'err'); }
+    });
   };
 }
 
@@ -498,7 +677,7 @@ function renderDevices(root) {
       el.dataset.status = val;
       el.textContent = val || '未设置';
       el.className = 'badge ' + statusClass(val);
-      toast('状态已更新');
+      toast('状态已更新', 'ok');
     });
     $$('#table-area tbody tr').forEach(tr => {
       const id = +tr.dataset.id;
@@ -510,7 +689,7 @@ function renderDevices(root) {
       };
       tr.querySelector('[data-act="edit"]').onclick = () => deviceForm(row);
       tr.querySelector('[data-act="del"]').onclick = () => confirmDelete(`确定删除设备 ${row.device_no} 吗？`, async () => {
-        await api('devices/' + id, { method: 'DELETE' }); selected.delete(id); toast('已删除', 'ok'); loadDevices();
+        await api('devices/' + id, { method: 'DELETE' }); selected.delete(id); toast('已删除，可在回收站恢复', 'ok'); loadDevices();
       });
       tr.querySelector('[data-act="detail"]').onclick = () => deviceDetail(row);
     });
@@ -529,13 +708,17 @@ function renderDevices(root) {
       <select id="batch-status" style="width:auto"><option value="">--选择状态--</option>${optList('账号状态').map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('')}</select>
       <button class="btn btn-primary btn-sm" id="batch-apply">批量应用</button>
       <button class="btn btn-ghost btn-sm" id="batch-clear">取消选择</button></div>`;
-    $('#batch-apply').onclick = async () => {
+    $('#batch-apply').onclick = () => {
       const status = $('#batch-status').value;
       if (!status) return toast('请选择状态', 'err');
-      const r = await api('devices/batch-status', {
-        method: 'POST', body: JSON.stringify({ ids: [...ts.selected], slot: $('#batch-slot-no').value, status }),
+      return withBusy($('#batch-apply'), '处理中…', async () => {
+        try {
+          const r = await api('devices/batch-status', {
+            method: 'POST', body: JSON.stringify({ ids: [...ts.selected], slot: $('#batch-slot-no').value, status }),
+          });
+          toast(`已更新 ${r.count} 条记录`, 'ok'); ts.selected.clear(); loadDevices();
+        } catch (ex) { toast(ex.message, 'err'); }
       });
-      toast(`已更新 ${r.count} 条记录`, 'ok'); ts.selected.clear(); loadDevices();
     };
     $('#batch-clear').onclick = () => { ts.selected.clear(); loadDevices(); };
   }
@@ -583,7 +766,7 @@ function renderDevices(root) {
     bindQuickBadges($('#modal-root'), async (el, kind, val) => {
       await api(`devices/${row.id}/status`, { method: 'PATCH', body: JSON.stringify({ slot: el.dataset.slot, status: val }) });
       el.dataset.status = val; el.textContent = val || '未设置'; el.className = 'badge ' + statusClass(val);
-      toast('状态已更新'); loadDevices();
+      toast('状态已更新', 'ok'); loadDevices();
     });
     if ($('#detail-edit')) $('#detail-edit').onclick = () => { closeModal(); deviceForm(row); };
   }
@@ -634,7 +817,7 @@ function renderSims(root) {
       const field = kind === 'usage' ? 'usage_status' : 'douyin_status';
       await api(`sims/${el.closest('tr').dataset.id}/status`, { method: 'PATCH', body: JSON.stringify({ field, status: val }) });
       el.dataset.status = val; el.textContent = val || '未设置'; el.className = 'badge ' + statusClass(val);
-      toast('状态已更新');
+      toast('状态已更新', 'ok');
     });
     $$('#table-area tbody tr').forEach(tr => {
       const id = +tr.dataset.id, row = rows.find(x => x.id === id);
@@ -644,7 +827,7 @@ function renderSims(root) {
       };
       tr.querySelector('[data-act="edit"]').onclick = () => simForm(row);
       tr.querySelector('[data-act="del"]').onclick = () => confirmDelete(`确定删除手机号 ${row.phone} 吗？`, async () => {
-        await api('sims/' + id, { method: 'DELETE' }); ts.selected.delete(id); toast('已删除', 'ok'); loadSims();
+        await api('sims/' + id, { method: 'DELETE' }); ts.selected.delete(id); toast('已删除，可在回收站恢复', 'ok'); loadSims();
       });
     });
     $('#chk-all').onchange = (e) => { rows.forEach(r => e.target.checked ? ts.selected.add(r.id) : ts.selected.delete(r.id)); loadSims(); };
@@ -664,13 +847,17 @@ function renderSims(root) {
     };
     sync();
     $('#batch-field').onchange = sync;
-    $('#batch-apply').onclick = async () => {
+    $('#batch-apply').onclick = () => {
       const status = $('#batch-status').value;
       if (!status) return toast('请选择状态', 'err');
-      const r = await api('sims/batch-status', {
-        method: 'POST', body: JSON.stringify({ ids: [...ts.selected], field: $('#batch-field').value, status }),
+      return withBusy($('#batch-apply'), '处理中…', async () => {
+        try {
+          const r = await api('sims/batch-status', {
+            method: 'POST', body: JSON.stringify({ ids: [...ts.selected], field: $('#batch-field').value, status }),
+          });
+          toast(`已更新 ${r.count} 条记录`, 'ok'); ts.selected.clear(); loadSims();
+        } catch (ex) { toast(ex.message, 'err'); }
       });
-      toast(`已更新 ${r.count} 条记录`, 'ok'); ts.selected.clear(); loadSims();
     };
     $('#batch-clear').onclick = () => { ts.selected.clear(); loadSims(); };
   }
@@ -736,7 +923,7 @@ function renderWechats(root) {
       const id = +tr.dataset.id, row = rows.find(x => x.id === id);
       tr.querySelector('[data-act="edit"]').onclick = () => wxForm(row);
       tr.querySelector('[data-act="del"]').onclick = () => confirmDelete(`确定删除微信号 ${row.wechat_id} 吗？`, async () => {
-        await api('wechats/' + id, { method: 'DELETE' }); toast('已删除', 'ok'); loadWx();
+        await api('wechats/' + id, { method: 'DELETE' }); toast('已删除，可在回收站恢复', 'ok'); loadWx();
       });
     });
   }
@@ -786,7 +973,7 @@ function renderNotes(root) {
       const id = +tr.dataset.id, row = rows.find(x => x.id === id);
       tr.querySelector('[data-act="edit"]').onclick = () => noteForm(row);
       tr.querySelector('[data-act="del"]').onclick = () => confirmDelete('确定删除此条备注吗？', async () => {
-        await api('notes/' + id, { method: 'DELETE' }); toast('已删除', 'ok'); loadNotes();
+        await api('notes/' + id, { method: 'DELETE' }); toast('已删除，可在回收站恢复', 'ok'); loadNotes();
       });
     });
   }
@@ -839,7 +1026,7 @@ function renderCancelled(root) {
       cancelledForm(res.rows.find(x => x.id === +b.dataset.edit));
     });
     $$('#table-area [data-del]').forEach(b => b.onclick = () => confirmDelete('确定移除此注销号码吗？', async () => {
-      await api('cancelled/' + b.dataset.del, { method: 'DELETE' }); toast('已删除', 'ok'); loadCancelled();
+      await api('cancelled/' + b.dataset.del, { method: 'DELETE' }); toast('已删除，可在回收站恢复', 'ok'); loadCancelled();
     }));
   }
 }
@@ -854,7 +1041,7 @@ function renderReports(root) {
     <div class="card-body">
       ${editable ? `<div class="upload-box" id="report-drop">
         <input type="file" id="report-files" accept="image/*" multiple>
-        <div class="upload-tip">点击选择图片，或将截图拖到这里（可一次选择多张）</div>
+        <div class="upload-tip"><span class="tip-desktop">点击选择图片，或将截图拖到这里（可一次选择多张）</span><span class="tip-mobile">点击拍照或从相册选择图片（可多选）</span></div>
         <div class="thumb-list" id="report-preview"></div>
       </div>
       <label class="field" style="margin-top:14px"><span>备注</span><textarea id="report-remark" class="long-text" rows="3" placeholder="填写本次上报的说明或备注…"></textarea></label>
@@ -863,7 +1050,7 @@ function renderReports(root) {
     </div>
   </div>
   <div class="card"><div class="card-head"><h3>上报记录</h3></div>
-    <div class="table-scroll" id="report-table"></div>
+    <div class="table-scroll report-cards" id="report-table"></div>
   </div>`;
   if (!editable) { loadReports(); return; }
 
@@ -911,14 +1098,15 @@ function renderReports(root) {
 
   async function loadReports() {
     const res = await api('reports');
-    $('#report-table').innerHTML = `<table><thead><tr><th style="width:260px">凭证图片</th><th>备注</th><th style="width:100px">审核状态</th><th style="width:150px">上报时间</th><th style="width:160px">操作</th></tr></thead><tbody>
+    $('#report-table').innerHTML = `<table><thead><tr><th style="width:260px">凭证图片</th><th>备注</th><th style="width:120px">分派给</th><th style="width:100px">审核状态</th><th style="width:150px">上报时间</th><th style="width:160px">操作</th></tr></thead><tbody>
       ${res.rows.map(r => `<tr data-id="${r.id}">
-        <td><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
-        <td><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}</td>
-        <td>${reviewBadge(r.review_status)}</td>
-        <td class="num muted">${esc(r.created_at)}</td>
-        <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-edit="${r.id}"${dis}>编辑</button><button class="link-btn danger" data-del="${r.id}"${dis}>删除</button></td>
-      </tr>`).join('') || '<tr><td colspan="5" class="empty">暂无上报记录</td></tr>'}
+        <td data-label="凭证图片"><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
+        <td data-label="备注"><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}</td>
+        <td data-label="分派给">${r.assigned_to ? `<span class="tag">${esc(r.assigned_to)}</span>` : '<span class="muted">—</span>'}</td>
+        <td data-label="审核状态">${reviewBadge(r.review_status)}</td>
+        <td data-label="上报时间" class="num muted">${esc(r.created_at)}</td>
+        <td data-label="操作" class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-edit="${r.id}"${dis}>编辑</button><button class="link-btn danger" data-del="${r.id}"${dis}>删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="6" class="empty">暂无上报记录</td></tr>'}
       </tbody></table>`;
     $$('#report-table [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
     $$('#report-table [data-detail]').forEach(b => b.onclick = () => {
@@ -934,7 +1122,7 @@ function renderReports(root) {
       });
     });
     $$('#report-table [data-del]').forEach(b => b.onclick = () => confirmDelete('确定删除这条上报记录及其凭证图片吗？', async () => {
-      await api('reports/' + b.dataset.del, { method: 'DELETE' }); toast('已删除', 'ok'); loadReports();
+      await api('reports/' + b.dataset.del, { method: 'DELETE' }); toast('已删除，可在回收站恢复', 'ok'); loadReports();
     }));
   }
 }
@@ -960,24 +1148,51 @@ function renderReview(root) {
     const res = await api('review' + (status ? '?status=' + encodeURIComponent(status) : ''));
     $('#review-table').innerHTML = `<table><thead><tr>
       <th style="width:240px">凭证图片</th><th>备注 / 审核意见</th><th style="width:100px">上报人</th>
-      <th style="width:150px">上报时间</th><th style="width:100px">审核状态</th><th style="width:220px">操作</th>
+      <th style="width:120px">分派给</th><th style="width:150px">上报时间</th><th style="width:100px">审核状态</th><th style="width:260px">操作</th>
     </tr></thead><tbody>
       ${res.rows.map(r => `<tr data-id="${r.id}">
         <td><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
         <td><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}${r.reviewed_by ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(r.reviewed_by)} · ${esc(r.reviewed_at)}</div>` : ''}</td>
         <td>${esc(r.username)}</td>
+        <td>${r.assigned_to ? `<span class="tag">${esc(r.assigned_to)}</span><div class="muted" style="font-size:11px;margin-top:3px">${esc(r.assigned_by || '')}</div>` : '<span class="muted">—</span>'}</td>
         <td class="num muted">${esc(r.created_at)}</td>
         <td>${reviewBadge(r.review_status)}</td>
-        <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-review="approved" data-id="${r.id}">通过</button><button class="link-btn danger" data-review="rejected" data-id="${r.id}">驳回</button></td>
-      </tr>`).join('') || '<tr><td colspan="6" class="empty">暂无客资上报记录</td></tr>'}
+        <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-assign="${r.id}">分派</button><button class="link-btn" data-review="approved" data-id="${r.id}">通过</button><button class="link-btn danger" data-review="rejected" data-id="${r.id}">驳回</button></td>
+      </tr>`).join('') || '<tr><td colspan="7" class="empty">暂无客资上报记录</td></tr>'}
       </tbody></table>`;
     $$('#review-table [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
     $$('#review-table [data-detail]').forEach(b => b.onclick = () => {
       openReportDetail(res.rows.find(x => x.id === +b.dataset.detail));
     });
+    $$('#review-table [data-assign]').forEach(b => b.onclick = () => {
+      openAssign(res.rows.find(x => x.id === +b.dataset.assign));
+    });
     $$('#review-table [data-review]').forEach(b => b.onclick = () => {
       openReview(res.rows.find(x => x.id === +b.dataset.id), b.dataset.review);
     });
+  }
+
+  function openAssign(row) {
+    modal(`<div class="modal-head"><h3>分派上报 · ${esc(row.username)}</h3><button class="icon-btn" data-close>×</button></div>
+      <form id="assign-form"><div class="modal-body">
+        <div class="detail-grid" style="margin-bottom:16px">
+          <div class="detail-item"><span>上报人</span><strong>${esc(row.username)}</strong></div>
+          <div class="detail-item"><span>上报时间</span><strong>${esc(row.created_at)}</strong></div>
+          <div class="detail-item"><span>当前分派</span><strong>${row.assigned_to ? esc(row.assigned_to) : '未分派'}</strong></div>
+        </div>
+        <label class="field"><span>分配给谁</span><textarea name="assigned_to" class="short-text" rows="1" placeholder="填写姓名或账号，留空表示取消分派">${esc(row.assigned_to || '')}</textarea></label>
+        <div class="muted" style="font-size:12px;margin:-8px 0 0">分派结果会显示在「客资上报」记录中，操作会记入日志。</div>
+      </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存分派</button></div></form>`, 'narrow');
+    $('#assign-form').onsubmit = (e) => {
+      e.preventDefault();
+      const assigned_to = String(new FormData(e.target).get('assigned_to') || '').trim();
+      return withBusy($('#assign-form button[type=submit]'), '保存中…', async () => {
+        try {
+          await api('review/' + row.id + '/assign', { method: 'POST', body: JSON.stringify({ assigned_to }) });
+          toast(assigned_to ? '已分派给 ' + assigned_to : '已取消分派', 'ok'); closeModal(); loadReview();
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
+    };
   }
 
   function openReview(row, status) {
@@ -997,13 +1212,15 @@ function renderReview(root) {
       </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button>
         <button type="submit" class="btn ${approve ? 'btn-primary' : 'btn-danger'}">确认${approve ? '通过' : '驳回'}</button></div></form>`, 'wide');
     $$('#review-form [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
-    $('#review-form').onsubmit = async (e) => {
+    $('#review-form').onsubmit = (e) => {
       e.preventDefault();
       const note = String(new FormData(e.target).get('note') || '');
-      try {
-        await api('review/' + row.id, { method: 'POST', body: JSON.stringify({ status, note }) });
-        toast('审核已保存', 'ok'); closeModal(); loadReview();
-      } catch (ex) { toast(ex.message, 'err'); }
+      return withBusy($('#review-form button[type=submit]'), '提交中…', async () => {
+        try {
+          await api('review/' + row.id, { method: 'POST', body: JSON.stringify({ status, note }) });
+          toast('审核已保存', 'ok'); closeModal(); loadReview();
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
     };
   }
 }
@@ -1073,7 +1290,7 @@ function renderLeads(root) {
     $$('#lead-table [data-detail]').forEach(b => b.onclick = () => leadDetailModal(res.rows.find(x => x.id === +b.dataset.detail)));
     $$('#lead-table [data-edit]').forEach(b => b.onclick = () => leadForm(res.rows.find(x => x.id === +b.dataset.edit)));
     $$('#lead-table [data-del]').forEach(b => b.onclick = () => confirmDelete('确定删除这条客资信息吗？', async () => {
-      await api('leads/' + b.dataset.del, { method: 'DELETE' }); toast('已删除', 'ok'); loadLeads();
+      await api('leads/' + b.dataset.del, { method: 'DELETE' }); toast('已删除，可在回收站恢复', 'ok'); loadLeads();
     }));
   }
 
@@ -1135,6 +1352,281 @@ function renderLookup(root) {
   }
 }
 
+/* ---------------- employees (company department tree + staff files) ---------------- */
+function renderEmployees(root) {
+  const editable = can('employees', 'edit');
+  if (!state.empUi) state.empUi = { q: '', dept_id: '', page: 1 };
+  const ui = state.empUi;
+  const roleOptions = () => state.options?.['角色身份'] || ['组长', '组员'];
+  let nodes = [];
+
+  function treeOptions(list, selected, allLabel, name = '') {
+    const byId = Object.fromEntries(list.map(o => [o.id, o]));
+    const depth = o => { let d = 0, cur = o; while (cur && cur.parent_id && byId[cur.parent_id] && d < 20) { d++; cur = byId[cur.parent_id]; } return d; };
+    return `${name ? `<select name="${name}">` : ''}<option value="">${allLabel}</option>` + list.map(o =>
+      `<option value="${o.id}" ${String(selected) === String(o.id) ? 'selected' : ''}>${'　'.repeat(depth(o))}${esc(o.name)}</option>`).join('') + (name ? '</select>' : '');
+  }
+
+  function pathOf(id) {
+    const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
+    const chain = [];
+    let cur = id, guard = 0;
+    while (cur && byId[cur] && guard++ < 30) { chain.unshift(byId[cur].name); cur = byId[cur].parent_id; }
+    return chain.join(' / ');
+  }
+
+  function deptTreeRows(pid, depth) {
+    return nodes.filter(n => (n.parent_id == null ? null : n.parent_id) === pid)
+      .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id)
+      .map(n => {
+        const active = String(ui.dept_id) === String(n.id);
+        return `<div class="org-node ${active ? 'active' : ''}" data-dept="${n.id}" style="padding-left:${10 + depth * 16}px">
+          <span class="org-icon">${depth === 0 ? '▦' : '└'}</span>
+          <span class="org-name" title="${esc(n.name)}">${esc(n.name)}</span>
+          ${n.status === '停用' ? '<span class="badge badge-static b-muted">停用</span>' : ''}
+          <span class="org-count">${n.employee_count} 人</span>
+          <span class="org-ops">
+            ${editable ? `${n.level !== '小组' ? `<button class="link-btn" data-add-child="${n.id}" title="新增下级部门">+ 下级</button>` : ''}<button class="link-btn" data-edit-dept="${n.id}" title="编辑部门">✎</button><button class="link-btn danger" data-del-dept="${n.id}" title="删除部门">×</button>` : ''}
+          </span>
+        </div>` + deptTreeRows(n.id, depth + 1);
+      }).join('');
+  }
+
+  async function load() {
+    root.innerHTML = '<div class="org-layout"><div class="card"><div class="empty">加载中…</div></div><div class="card"><div class="empty">加载中…</div></div></div>';
+    const params = new URLSearchParams({ page: ui.page, page_size: 20 });
+    if (ui.q) params.set('q', ui.q);
+    if (ui.dept_id) params.set('dept_id', ui.dept_id);
+    try {
+      const [dRes, res] = await Promise.all([api('departments'), api('employees?' + params)]);
+      nodes = dRes.nodes || [];
+      if (ui.dept_id && !nodes.some(n => String(n.id) === String(ui.dept_id))) ui.dept_id = '';
+      paint(res);
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  function paint(res) {
+    const rows = res.rows || [], orgs = res.orgs || [];
+    const departments = nodes.length ? nodes : (res.departments || []);
+    const byId = Object.fromEntries(departments.map(n => [n.id, n]));
+    const sel = ui.dept_id ? byId[+ui.dept_id] : null;
+    const allCount = departments.reduce((s, n) => s + (n.employee_count || 0), 0);
+    const pages = Math.max(1, Math.ceil((res.total || 0) / (res.page_size || 20)));
+    const trs = rows.map(r => `<tr>
+      <td><b>${esc(r.name)}</b></td>
+      <td>${r.dept_name ? esc(r.dept_name) : '<span class="muted">—</span>'}</td>
+      <td>${r.role_in_dept ? `<span class="tag">${esc(r.role_in_dept)}</span>` : '<span class="muted">—</span>'}</td>
+      <td>${r.org_name ? esc(r.org_name) : '<span class="muted">—</span>'}</td>
+      <td>${r.phone ? esc(r.phone) : '<span class="muted">—</span>'}</td>
+      <td><span class="badge badge-static ${r.status === '在职' ? 'b-normal' : 'b-muted'}">${esc(r.status || '在职')}</span></td>
+      <td>${r.admin_username ? `<span class="tag">${esc(r.admin_username)}</span>` : '<span class="muted">未开账号</span>'}</td>
+      <td><div class="remark-preview" title="${esc(r.remark || '')}">${esc(r.remark || '—')}</div></td>
+      <td class="actions">
+        <button class="link-btn" data-detail="${r.id}">详情</button>
+        ${editable ? `<button class="link-btn" data-edit="${r.id}">编辑</button><button class="link-btn danger" data-del="${r.id}">删除</button>` : ''}
+      </td>
+    </tr>`).join('');
+    root.innerHTML = `<div class="org-layout">
+      <div class="card">
+        <div class="card-head"><div><h3>公司部门树</h3><small>点部门筛选人员（含下级）</small></div>
+          ${editable ? '<button class="btn btn-primary btn-sm" id="dept-add">+ 新增部门</button>' : ''}</div>
+        <div class="org-tree">
+          <div class="org-node ${sel ? '' : 'active'}" data-dept="">
+            <span class="org-icon">▤</span><span class="org-name">全部人员</span><span class="org-count">${allCount} 人</span>
+          </div>
+          ${deptTreeRows(null, 0) || '<div class="empty">暂无部门</div>'}
+        </div>
+        <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">
+          部门树支持「公司 / 事业部 / 部门 / 小组」多级，小组为最末级、不能再新增下级；按部门筛选人员时会自动包含其所有下级部门。后台权限组织仍在「账号管理」中维护。
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h3>${sel ? esc(sel.name) + ' · 人员' : '全部人员'}</h3><small>${sel ? esc(pathOf(sel.id)) + ' · 含下级部门' : '公司全部部门人员档案'}</small></div>
+          ${editable ? '<button class="btn btn-primary btn-sm" id="emp-add">+ 新增人员</button>' : ''}</div>
+        <div class="toolbar">
+          <input class="search" id="emp-q" placeholder="搜索姓名 / 手机号…" value="${esc(ui.q)}">
+          <div class="spacer"></div>
+          <span class="muted" style="font-size:12px">共 ${res.total || 0} 人</span>
+        </div>
+        <div class="table-scroll"><table><thead><tr>
+          <th>姓名</th><th>所属部门</th><th>角色身份</th><th>权限组织</th><th>联系方式</th>
+          <th>状态</th><th>后台账号</th><th>备注</th><th>操作</th>
+        </tr></thead><tbody>${trs || '<tr><td colspan="9" class="empty">暂无人员数据</td></tr>'}</tbody></table></div>
+        <div class="card-body" style="display:flex;align-items:center;gap:10px;border-top:1px solid var(--border)">
+          <button class="btn btn-outline btn-sm" id="emp-prev" ${ui.page <= 1 ? 'disabled' : ''}>上一页</button>
+          <span class="muted" style="font-size:12px">第 ${ui.page} / ${pages} 页</span>
+          <button class="btn btn-outline btn-sm" id="emp-next" ${ui.page >= pages ? 'disabled' : ''}>下一页</button>
+          <div class="spacer"></div>
+          <span class="muted" style="font-size:12px">角色身份仅用于人员档案与大屏统计，不决定后台权限；可在「账号管理」中关联登录账号。</span>
+        </div>
+      </div>
+    </div>`;
+
+    $$('[data-dept]', root).forEach(el => el.onclick = e => {
+      if (e.target.closest('[data-add-child],[data-edit-dept],[data-del-dept]')) return;
+      ui.dept_id = el.dataset.dept || '';
+      ui.page = 1; load();
+    });
+    if (editable) {
+      $('#dept-add').onclick = () => openDeptForm(null, null);
+      $$('[data-add-child]', root).forEach(b => b.onclick = () => openDeptForm(null, +b.dataset.addChild));
+      $$('[data-edit-dept]', root).forEach(b => b.onclick = () => openDeptForm(byId[+b.dataset.editDept], null));
+      $$('[data-del-dept]', root).forEach(b => b.onclick = () => {
+        const n = byId[+b.dataset.delDept];
+        confirmDelete(`确定删除部门「${n.name}」吗？`, async () => {
+          await api('departments/' + n.id, { method: 'DELETE' });
+          toast('部门已删除', 'ok'); ui.dept_id = ''; ui.page = 1; load();
+        });
+      });
+    }
+    const applyFilter = () => { ui.page = 1; ui.q = $('#emp-q').value.trim(); load(); };
+    let timer;
+    $('#emp-q').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(applyFilter, 300); });
+    $('#emp-prev').onclick = () => { if (ui.page > 1) { ui.page--; load(); } };
+    $('#emp-next').onclick = () => { if (ui.page < pages) { ui.page++; load(); } };
+    if (editable) $('#emp-add').onclick = () => openForm(null, orgs, departments, sel ? sel.id : null);
+    $$('[data-detail]', root).forEach(b => b.onclick = () => detail(rows.find(r => String(r.id) === b.dataset.detail), orgs, departments));
+    $$('[data-edit]', root).forEach(b => b.onclick = () => openForm(rows.find(r => String(r.id) === b.dataset.edit), orgs, departments));
+    $$('[data-del]', root).forEach(b => b.onclick = () => {
+      const r = rows.find(x => String(x.id) === b.dataset.del);
+      confirmDelete(`确定删除人员「${r.name}」吗？`, async () => {
+        await api('employees/' + r.id, { method: 'DELETE' });
+        toast('人员已删除', 'ok'); load();
+      });
+    });
+  }
+
+  function openDeptForm(n, defaultParent) {
+    const DEPT_LEVELS = ['公司', '事业部', '部门', '小组'];
+    const byId = Object.fromEntries(nodes.map(d => [d.id, d]));
+    const depth = d => { let k = 0, cur = d; while (cur && cur.parent_id && byId[cur.parent_id] && k < 20) { k++; cur = byId[cur.parent_id]; } return k; };
+    const excluded = new Set();
+    if (n) {
+      const stack = [n.id];
+      while (stack.length) {
+        const id = stack.pop();
+        excluded.add(id);
+        nodes.forEach(d => { if (d.parent_id === id) stack.push(d.id); });
+      }
+    }
+    const parentOpts = `<option value="">顶层（无上级）</option>` + nodes.filter(d => d.level !== '小组' && !excluded.has(d.id)).map(d =>
+      `<option value="${d.id}" ${(n ? n.parent_id : defaultParent) === d.id ? 'selected' : ''}>${'　'.repeat(depth(d))}${esc(d.name)}</option>`).join('');
+    const levelOptsFor = (pid) => {
+      const p = pid ? byId[+pid] : null;
+      const list = p ? DEPT_LEVELS.slice(DEPT_LEVELS.indexOf(p.level) + 1) : DEPT_LEVELS.slice(0, 1);
+      return list.map(v => `<option value="${v}">${v}</option>`).join('');
+    };
+    const initParent = n ? (n.parent_id || '') : (defaultParent || '');
+    modal(`<div class="modal-head"><h3>${n ? '编辑部门：' + esc(n.name) : '新增部门'}</h3><button class="icon-btn" data-close>×</button></div>
+      <form id="dept-form"><div class="modal-body"><div class="form-grid">
+        <label class="field"><span>部门名称 *</span><textarea name="name" class="short-text" rows="1" required>${esc(n?.name || '')}</textarea></label>
+        <label class="field"><span>部门编码</span><textarea name="code" class="short-text" rows="1" placeholder="唯一，可留空">${esc(n?.code || '')}</textarea></label>
+        <label class="field"><span>上级部门</span><select name="parent_id">${parentOpts}</select></label>
+        <label class="field"><span>层级</span><select name="level">${levelOptsFor(initParent)}</select></label>
+        <label class="field"><span>状态</span><select name="status">
+          ${['启用', '停用'].map(v => `<option value="${v}" ${(n?.status || '启用') === v ? 'selected' : ''}>${v}</option>`).join('')}
+        </select></label>
+        <label class="field"><span>排序号</span><input type="number" name="sort_order" value="${n?.sort_order ?? 0}"></label>
+      </div></div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`, 'narrow');
+    const parentSel = $('#dept-form [name=parent_id]'), levelSel = $('#dept-form [name=level]');
+    const syncLevels = () => {
+      const prev = levelSel.value;
+      levelSel.innerHTML = levelOptsFor(parentSel.value);
+      levelSel.value = [...levelSel.options].some(o => o.value === prev) ? prev : (levelSel.options[0]?.value || '小组');
+    };
+    parentSel.onchange = syncLevels;
+    syncLevels();
+    if (n) levelSel.value = n.level;
+    $$('#dept-form textarea').forEach(ta => ta.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); $('#dept-form').requestSubmit(); }
+    }));
+    $('#dept-form').onsubmit = (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const pid = fd.get('parent_id') ? +fd.get('parent_id') : null;
+      const level = fd.get('level');
+      const p = pid ? byId[pid] : null;
+      if (p && p.level === '小组') return toast('小组为最末级，不能再新增下级', 'err');
+      if (p && DEPT_LEVELS.indexOf(level) <= DEPT_LEVELS.indexOf(p.level)) return toast('下级层级必须低于上级部门', 'err');
+      if (!p && level !== '公司') return toast('顶层部门层级只能为公司', 'err');
+      const body = {
+        name: fd.get('name'), code: fd.get('code'), level, status: fd.get('status'),
+        sort_order: +fd.get('sort_order') || 0, parent_id: pid,
+      };
+      return withBusy($('#dept-form button[type=submit]'), '保存中…', async () => {
+        try {
+          if (n) await api('departments/' + n.id, { method: 'PUT', body: JSON.stringify(body) });
+          else await api('departments', { method: 'POST', body: JSON.stringify(body) });
+          toast('部门已保存', 'ok'); closeModal(); load();
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
+    };
+  }
+
+  function detail(r, orgs, departments) {
+    if (!r) return;
+    const org = (orgs || []).find(o => o.id === r.org_id);
+    const dept = (departments || []).find(d => d.id === r.dept_id);
+    const items = [
+      ['姓名', r.name], ['工号', r.employee_no], ['所属部门', dept ? dept.name : ''], ['角色身份', r.role_in_dept], ['权限组织', org ? org.name : ''],
+      ['岗位', r.position], ['联系方式', r.phone], ['状态', r.status],
+      ['入职日期', r.hire_date], ['离职日期', r.leave_date], ['关联后台账号', r.admin_username || '未开账号'],
+    ];
+    modal(`<div class="modal-head"><h3>人员详情：${esc(r.name)}</h3><button class="icon-btn" data-close>×</button></div>
+      <div class="modal-body">
+        ${items.map(([k, v]) => `<div class="detail-item"><span>${k}</span><div>${v ? esc(v) : '<span class="muted">—</span>'}</div></div>`).join('')}
+        <div class="detail-item" style="display:block"><span>备注</span><div style="white-space:pre-wrap;word-break:break-word;margin-top:6px">${esc(r.remark || '—')}</div></div>
+      </div>
+      <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button></div>`, 'narrow');
+  }
+
+  function openForm(r, orgs, departments, defaultDeptId) {
+    const orgOpts = `<option value="">未分配权限组织</option>` + (orgs || []).map(o =>
+      `<option value="${o.id}" ${r && r.org_id === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('');
+    const deptVal = r ? (r.dept_id ?? '') : (defaultDeptId ?? '');
+    modal(`<div class="modal-head"><h3>${r ? '编辑人员：' + esc(r.name) : '新增人员'}</h3><button class="icon-btn" data-close>×</button></div>
+      <form id="emp-form"><div class="modal-body"><div class="form-grid">
+        <label class="field"><span>姓名 *</span><textarea name="name" class="short-text" rows="1" required>${esc(r?.name || '')}</textarea></label>
+        <label class="field"><span>工号</span><textarea name="employee_no" class="short-text" rows="1" placeholder="唯一工号，可留空">${esc(r?.employee_no || '')}</textarea></label>
+        <label class="field"><span>所属部门</span>${treeOptions(departments || [], deptVal, '未分配部门', 'dept_id')}</label>
+        <label class="field"><span>角色身份</span><select name="role_in_dept">
+          <option value="">未设置</option>
+          ${roleOptions().map(v => `<option value="${esc(v)}" ${r?.role_in_dept === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+        </select></label>
+        <label class="field"><span>权限组织（后台授权用）</span><select name="org_id">${orgOpts}</select></label>
+        <label class="field"><span>岗位</span><textarea name="position" class="short-text" rows="1">${esc(r?.position || '')}</textarea></label>
+        <label class="field"><span>联系方式</span><textarea name="phone" class="short-text" rows="1">${esc(r?.phone || '')}</textarea></label>
+        <label class="field"><span>状态</span><select name="status">
+          ${['在职', '离职'].map(s => `<option value="${s}" ${(r?.status || '在职') === s ? 'selected' : ''}>${s}</option>`).join('')}
+        </select></label>
+        <label class="field"><span>入职日期</span><input type="date" name="hire_date" value="${esc(r?.hire_date || '')}"></label>
+        <label class="field"><span>离职日期</span><input type="date" name="leave_date" value="${esc(r?.leave_date || '')}"></label>
+        <label class="field field-wide"><span>备注</span><textarea name="remark" class="long-text" rows="3" placeholder="可调优、补充人员说明">${esc(r?.remark || '')}</textarea></label>
+      </div></div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`, 'narrow');
+    $$('#emp-form textarea').forEach(ta => ta.addEventListener('keydown', e => {
+      if (e.key !== 'Enter') return;
+      if (ta.classList.contains('short-text') || e.ctrlKey || e.metaKey) { e.preventDefault(); $('#emp-form').requestSubmit(); }
+    }));
+    $('#emp-form').onsubmit = (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const body = {};
+      ['name', 'employee_no', 'role_in_dept', 'position', 'phone', 'status', 'hire_date', 'leave_date', 'remark'].forEach(k => body[k] = fd.get(k) || '');
+      body.org_id = fd.get('org_id') ? +fd.get('org_id') : null;
+      body.dept_id = fd.get('dept_id') ? +fd.get('dept_id') : null;
+      return withBusy($('#emp-form button[type=submit]'), '保存中…', async () => {
+        try {
+          if (r) await api('employees/' + r.id, { method: 'PUT', body: JSON.stringify(body) });
+          else await api('employees', { method: 'POST', body: JSON.stringify(body) });
+          toast('人员已保存', 'ok'); closeModal(); load();
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
+    };
+  }
+
+  load();
+}
+
 /* ---------------- options ---------------- */
 function renderOptions(root) {
   const editable = can('options', 'edit');
@@ -1149,11 +1641,15 @@ function renderOptions(root) {
         <div data-chips="${esc(cat)}">${res.options[cat].map(v => `<span class="tag" style="font-size:12px;padding:4px 9px">${esc(v)} <button class="link-btn danger" data-remove="${esc(v)}" title="删除"${dis}>×</button></span>`).join('') || '<span class="muted">暂无选项</span>'}</div>
         ${editable ? `<div style="display:flex;gap:6px;margin-top:12px"><input data-new="${esc(cat)}" placeholder="新增选项…"><button class="btn btn-primary btn-sm" data-add="${esc(cat)}">添加</button></div>` : ''}
       </div></div>`).join('');
-    $$('[data-add]').forEach(b => b.onclick = async () => {
+    $$('[data-add]').forEach(b => b.onclick = () => {
       const cat = b.dataset.add, inp = $(`[data-new="${cat}"]`), val = inp.value.trim();
-      if (!val) return;
-      await api('options', { method: 'POST', body: JSON.stringify({ category: cat, value: val }) });
-      toast('已添加选项', 'ok'); renderOptions(root);
+      if (!val) return toast('请输入选项值', 'err');
+      return withBusy(b, '添加中…', async () => {
+        try {
+          await api('options', { method: 'POST', body: JSON.stringify({ category: cat, value: val }) });
+          toast('已添加选项', 'ok'); renderOptions(root);
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
     });
     $$('[data-remove]').forEach(a => a.onclick = () => {
       const cat = a.closest('[data-chips]').dataset.chips;
@@ -1211,26 +1707,24 @@ const MENU_TREE = [
   { label: '客资管理', icon: '☷', children: [
     { key: 'leads', label: '客资信息', icon: '☷' },
   ] },
+  { label: '组织人员', icon: '♟', children: [
+    { key: 'employees', label: '人员管理', icon: '☺' },
+    { key: 'users', label: '账号管理', icon: '♟' },
+  ] },
   { label: '系统', icon: '⚙', children: [
-    { key: 'users', label: '组员管理', icon: '♟' },
     { key: 'options', label: '选项字典', icon: '☷' },
     { key: 'logs', label: '操作日志', icon: '◷' },
-    { key: 'settings', label: '系统设置', icon: '⚙' },
   ] },
 ];
 const MENU_KEYS = MENU_TREE.flatMap(g => g.children.map(c => c.key));
-function mergeLevel(a, b) {
-  if (b === 'none') return null;
-  if (a === 'edit' || b === 'edit') return 'edit';
-  return a || b || null;
-}
 
 function renderUsers(root) {
   root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
-  Promise.all([api('org'), api('admins'), api('roles')]).then(([orgRes, adminRes, roleRes]) => {
+  Promise.all([api('org'), api('admins'), api('roles'), api('employees?page_size=100').catch(() => ({ rows: [] }))]).then(([orgRes, adminRes, roleRes, empRes]) => {
     const nodes = orgRes.nodes || [];
     const rows = adminRes.rows || [];
     const roles = (roleRes.rows || []).filter(r => state.user.is_super || r.code !== 'super_admin');
+    const employees = empRes.rows || [];
     const editable = can('users', 'edit');
     const dis = editable ? '' : ' disabled';
     if (!state.orgUi) state.orgUi = { selected: null };
@@ -1263,42 +1757,6 @@ function renderUsers(root) {
       }
       return out;
     }
-    function effectiveOf(nid) {
-      const byId = nodeById(), chain = [], seen = new Set();
-      let cur = nid;
-      while (cur && !seen.has(cur)) {
-        seen.add(cur);
-        const n = byId[cur];
-        if (!n) break;
-        chain.unshift(n); cur = n.parent_id;
-      }
-      const perms = {};
-      chain.forEach(n => {
-        Object.entries(n.permissions || {}).forEach(([k, v]) => {
-          const lv = mergeLevel(perms[k], v);
-          if (lv) perms[k] = lv; else delete perms[k];
-        });
-      });
-      return perms;
-    }
-    function baseOfAdmin(a) {
-      const role = roleById()[a.role_id] || roles.find(r => r.code === 'viewer');
-      if (role && role.code === 'super_admin') return Object.fromEntries(MENU_KEYS.map(k => [k, 'edit']));
-      let perms = {};
-      try { perms = JSON.parse((role?.permissions) || '{}'); } catch (e) { perms = {}; }
-      Object.keys(perms).forEach(k => { if (perms[k] === 'none') delete perms[k]; });
-      const eff = effectiveOf(a.org_id);
-      MENU_KEYS.forEach(k => {
-        const lv = mergeLevel(perms[k], eff[k]);
-        if (lv) perms[k] = lv; else delete perms[k];
-      });
-      return perms;
-    }
-    function permTag(level) {
-      const cls = 'badge badge-static ' + (level === 'edit' ? 'b-normal' : level === 'view' ? 'b-info' : 'b-muted');
-      const label = level === 'edit' ? '可编辑' : level === 'view' ? '只读' : '无权限';
-      return `<span class="${cls}">${label}</span>`;
-    }
     function rolePerms(role) {
       if (!role || role.code === 'super_admin') return { all: true };
       try { return JSON.parse(role.permissions || '{}'); } catch (e) { return {}; }
@@ -1313,14 +1771,16 @@ function renderUsers(root) {
     function treeRows(pid, depth) {
       return childrenOf(pid).map(n => {
         const active = n.id === state.orgUi.selected;
+        const isDept = n.dept_id != null;
+        const canAddGroup = isDept && n.dept_level !== '小组';
         return `<div class="org-node ${active ? 'active' : ''}" data-org="${n.id}" style="padding-left:${10 + depth * 16}px">
-          <span class="org-icon">${depth === 0 ? '▣' : '└'}</span>
-          <span class="org-name" title="${esc(n.description || n.name)}">${esc(n.name)}</span>
+          <span class="org-icon">${isDept ? '▦' : '└'}</span>
+          <span class="org-name" title="${esc(isDept ? '部门（由人员管理部门树同步）' : (n.description || n.name))}">${esc(n.name)}</span>
           <span class="org-count">${n.admin_count}人</span>
           <span class="org-ops">
-            <button class="link-btn" data-org-auth="${n.id}" title="弹出菜单树授权"${dis}>授权</button>
-            <button class="link-btn" data-org-edit="${n.id}" title="编辑组织"${dis}>✎</button>
-            <button class="link-btn danger" data-org-del="${n.id}" title="删除组织"${dis}>×</button>
+            ${isDept
+              ? (editable && canAddGroup ? `<button class="link-btn" data-org-add="${n.id}" title="在该部门下新增权限组">+ 组</button>` : '')
+              : (editable ? `<button class="link-btn" data-org-edit="${n.id}" title="编辑权限组"${dis}>✎</button><button class="link-btn danger" data-org-del="${n.id}" title="删除权限组"${dis}>×</button>` : '')}
           </span>
         </div>` + treeRows(n.id, depth + 1);
       }).join('');
@@ -1330,40 +1790,41 @@ function renderUsers(root) {
       const sel = nodeById()[state.orgUi.selected];
       const members = rows.filter(a => a.org_id === sel?.id);
       const memberRows = members.map(a => {
-        const direct = Object.keys(a.direct_permissions || {}).length;
         const summary = a.is_super ? '<span class="badge badge-static b-purple">全部权限</span>'
           : MENU_KEYS.filter(k => a.permissions?.[k] === 'edit')
             .map(k => `<span class="tag">${esc(PERM_NAMES[k])}</span>`).join('');
         return `<tr>
           <td><b>${esc(a.username)}</b> ${a.id === state.user.id ? '<span class="tag">当前</span>' : ''}</td>
+          <td>${a.employee_name ? esc(a.employee_name) : '<span class="muted">—</span>'}</td>
           <td><span class="tag">${esc(a.role_name)}</span></td>
           <td>${summary || '<span class="muted">无编辑权限</span>'}</td>
-          <td>${direct ? `<span class="tag" style="background:#fffbeb;color:#92400e">${direct} 项单独授权</span>` : '<span class="muted">跟随组织/角色</span>'}</td>
+          <td>${a.is_super ? '<span class="muted">超管固定</span>' : '<span class="tag">账号独立授权</span>'}</td>
           <td class="num muted">${ts(a.created_at)}</td>
           <td class="actions"><button class="link-btn" data-admin-auth="${a.id}"${dis}>授权</button><button class="link-btn" data-admin-edit="${a.id}"${dis}>编辑</button>${a.id === state.user.id ? '' : `<button class="link-btn danger" data-admin-del="${a.id}"${dis}>删除</button>`}</td>
         </tr>`;
       }).join('');
       root.innerHTML = `<div class="org-layout">
-        <div class="card"><div class="card-head"><h3>组织树</h3>${editable ? '<button class="btn btn-primary btn-sm" id="add-org">+ 新增组织</button>' : ''}</div>
-          <div class="org-tree">${treeRows(null, 0) || '<div class="empty">暂无组织节点</div>'}</div>
-          <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">点「授权」弹出菜单树设置本级权限，下级组织可单独设置；成员权限由所属组织与角色共同决定。</div>
+        <div class="card"><div class="card-head"><h3>权限组织树</h3><small>点部门后的「+ 组」新增权限组</small></div>
+          <div class="org-tree">${treeRows(null, 0) || '<div class="empty">暂无部门节点</div>'}</div>
+          <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">部门节点由「人员管理」的公司部门树自动同步，改名/增删部门请到人员管理；小组为最末级、不能再新增权限组；此处只用于归类账号，不再影响权限。</div>
         </div>
-        <div class="card">${sel ? `<div class="card-head"><div><h3>${esc(sel.name)} · 组员</h3><small>${esc(orgPath(sel.id))}${sel.description ? ' · ' + esc(sel.description) : ''}</small></div>
-            ${editable ? '<button class="btn btn-primary btn-sm" id="add-admin">+ 添加组员</button>' : ''}</div>
+        <div class="card">${sel ? `<div class="card-head"><div><h3>${esc(sel.name)} · 账号</h3><small>${esc(orgPath(sel.id))}${sel.description ? ' · ' + esc(sel.description) : ''}</small></div>
+            ${editable ? '<button class="btn btn-primary btn-sm" id="add-admin">+ 添加账号</button>' : ''}</div>
           <div class="table-scroll"><table><thead><tr>
-            <th>登录账号</th><th>角色</th><th>可编辑菜单</th><th>授权方式</th><th>创建时间</th><th>操作</th>
-          </tr></thead><tbody>${memberRows || '<tr><td colspan="6" class="empty">该组织暂无组员</td></tr>'}</tbody></table></div>
-          <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">点「授权」弹出菜单树，可为单个组员设置「全部 / 只读 / 屏蔽」，未改动的菜单跟随组织与角色。</div>
+            <th>登录账号</th><th>关联人员</th><th>角色</th><th>可编辑菜单</th><th>授权方式</th><th>创建时间</th><th>操作</th>
+          </tr></thead><tbody>${memberRows || '<tr><td colspan="7" class="empty">该组织暂无账号</td></tr>'}</tbody></table></div>
+          <div class="card-body muted" style="font-size:12px;border-top:1px solid var(--border)">点账号行「授权」直接设置该账号每个菜单的「全部 / 只读 / 屏蔽」，不再从组织或角色继承；角色仅用于新建账号时预填默认权限。</div>
         </div>` : '<div class="empty">请在左侧选择组织节点</div>'}</div>
       </div>`;
       bindEvents();
     }
 
     function reload() {
-      Promise.all([api('org'), api('admins'), api('roles')]).then(([o, a, r]) => {
+      Promise.all([api('org'), api('admins'), api('roles'), api('employees?page_size=100').catch(() => ({ rows: [] }))]).then(([o, a, r, e]) => {
         nodes.splice(0, nodes.length, ...(o.nodes || []));
         rows.splice(0, rows.length, ...(a.rows || []));
         roles.splice(0, roles.length, ...((r.rows || []).filter(x => state.user.is_super || x.code !== 'super_admin')));
+        employees.splice(0, employees.length, ...(e.rows || []));
         if (!nodes.some(n => n.id === state.orgUi.selected)) state.orgUi.selected = nodes[0]?.id || null;
         paint();
       }).catch(e => toast(e.message, 'err'));
@@ -1375,29 +1836,36 @@ function renderUsers(root) {
         `<option value="${n.id}" ${selected === n.id ? 'selected' : ''}>${esc(orgPath(n.id))}</option>`).join('');
       return `<select name="${fieldName}">${allowEmpty ? `<option value="" ${!selected ? 'selected' : ''}>顶层组织</option>` : ''}${opts}</select>`;
     }
+    function deptSelectHtml(selected) {
+      const opts = nodes.filter(n => n.dept_id != null && n.dept_level !== '小组').map(n =>
+        `<option value="${n.id}" ${selected === n.id ? 'selected' : ''}>${esc(n.name)}</option>`).join('');
+      return `<select name="parent_id">${opts}</select>`;
+    }
     function openOrgForm(node, defaultParent) {
-      modal(`<div class="modal-head"><h3>${node ? '编辑组织：' + esc(node.name) : '新增组织'}</h3><button class="icon-btn" data-close>×</button></div>
+      modal(`<div class="modal-head"><h3>${node ? '编辑权限组：' + esc(node.name) : '新增权限组'}</h3><button class="icon-btn" data-close>×</button></div>
         <form id="org-form"><div class="modal-body">
-          <label class="field"><span>组织名称</span><textarea name="name" class="short-text" rows="1" required>${esc(node?.name || '')}</textarea></label>
-          <label class="field"><span>上级组织</span>${orgSelectHtml(node ? node.parent_id : defaultParent, true, node?.id)}</label>
-          <label class="field"><span>说明</span><textarea name="description" class="long-text" rows="3" placeholder="该组织负责的业务范围">${esc(node?.description || '')}</textarea></label>
+          <label class="field"><span>权限组名称</span><textarea name="name" class="short-text" rows="1" required>${esc(node?.name || '')}</textarea></label>
+          <label class="field"><span>所属部门</span>${deptSelectHtml(node ? node.parent_id : defaultParent)}</label>
+          <label class="field"><span>说明</span><textarea name="description" class="long-text" rows="3" placeholder="该权限组负责的业务范围">${esc(node?.description || '')}</textarea></label>
         </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`, 'narrow');
       $$('#org-form textarea').forEach(ta => ta.addEventListener('keydown', e => {
         if (e.key !== 'Enter') return;
         if (ta.classList.contains('short-text') || e.ctrlKey || e.metaKey) { e.preventDefault(); $('#org-form').requestSubmit(); }
       }));
-      $('#org-form').onsubmit = async (e) => {
+      $('#org-form').onsubmit = (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
         const body = { name: fd.get('name'), description: fd.get('description'), parent_id: fd.get('parent_id') ? +fd.get('parent_id') : null };
-        try {
-          if (node) await api('org/' + node.id, { method: 'PUT', body: JSON.stringify(body) });
-          else {
-            const r = await api('org', { method: 'POST', body: JSON.stringify(body) });
-            state.orgUi.selected = r.id;
-          }
-          toast('组织已保存', 'ok'); closeModal(); reload();
-        } catch (ex) { toast(ex.message, 'err'); }
+        return withBusy($('#org-form button[type=submit]'), '保存中…', async () => {
+          try {
+            if (node) await api('org/' + node.id, { method: 'PUT', body: JSON.stringify(body) });
+            else {
+              const r = await api('org', { method: 'POST', body: JSON.stringify(body) });
+              state.orgUi.selected = r.id;
+            }
+            toast('组织已保存', 'ok'); closeModal(); reload();
+          } catch (ex) { toast(ex.message, 'err'); }
+        });
       };
     }
 
@@ -1407,14 +1875,18 @@ function renderUsers(root) {
       const curPw = admin && state.user.is_super
         ? `<div class="detail-item" style="margin-bottom:18px"><span>当前密码（仅超级管理员可见）</span><div style="font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all">${admin.plain_password ? esc(admin.plain_password) : '<span class="muted">历史密码无明文记录，可在下方直接重置</span>'}</div></div>`
         : '';
-      modal(`<div class="modal-head"><h3>${admin ? '编辑组员：' + esc(admin.username) : '添加组员'}</h3><button class="icon-btn" data-close>×</button></div>
+      modal(`<div class="modal-head"><h3>${admin ? '编辑账号：' + esc(admin.username) : '添加账号'}</h3><button class="icon-btn" data-close>×</button></div>
         <form id="member-form"><div class="modal-body">
           ${admin ? '' : '<label class="field"><span>登录账号</span><textarea name="username" class="short-text" rows="1" required placeholder="至少 2 位"></textarea></label>'}
           ${curPw}
           <label class="field"><span>${admin ? '重置密码（至少 6 位，留空则不修改）' : '登录密码（至少 6 位）'}</span><input type="password" name="password" ${admin ? '' : 'required'}></label>
           <label class="field"><span>角色</span><select name="role_id">${roleOptions}</select></label>
           <label class="field"><span>所属组织</span>${orgSelectHtml(admin ? admin.org_id : state.orgUi.selected, false, null, 'org_id')}</label>
-          <div class="detail-item" style="margin-bottom:0"><span>角色权限预览</span><div id="role-perm-preview" class="muted" style="font-size:12px;line-height:1.7"></div></div>
+          <label class="field"><span>关联人员（选填，一人仅限一个后台账号）</span><select name="employee_id"><option value="">不关联</option>${employees.map(p => {
+            const taken = p.admin_username && p.admin_username !== admin?.username;
+            return `<option value="${p.id}" ${admin && admin.employee_id === p.id ? 'selected' : ''} ${taken ? 'disabled' : ''}>${esc(p.name)}${p.employee_no ? ' · ' + esc(p.employee_no) : ''}${taken ? '（已关联账号：' + esc(p.admin_username) + '）' : ''}</option>`;
+          }).join('')}</select></label>
+          <div class="detail-item" style="margin-bottom:0"><span>角色模板权限（新建账号时预填，之后单独授权）</span><div id="role-perm-preview" class="muted" style="font-size:12px;line-height:1.7"></div></div>
         </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div></form>`, 'narrow');
       const preview = () => {
         const r = roleById()[+$('#member-form [name=role_id]').value];
@@ -1426,28 +1898,27 @@ function renderUsers(root) {
         if (e.key === 'Enter') { e.preventDefault(); $('#member-form').requestSubmit(); }
       });
       preview();
-      $('#member-form').onsubmit = async (e) => {
+      $('#member-form').onsubmit = (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
-        const body = { org_id: +fd.get('org_id'), role_id: +fd.get('role_id'), password: fd.get('password') || '' };
-        try {
-          if (admin) await api('admins/' + admin.id, { method: 'PUT', body: JSON.stringify(body) });
-          else await api('admins', { method: 'POST', body: JSON.stringify({ username: fd.get('username'), ...body }) });
-          toast('组员已保存', 'ok'); closeModal(); reload();
-        } catch (ex) { toast(ex.message, 'err'); }
+        const body = { org_id: +fd.get('org_id'), role_id: +fd.get('role_id'), employee_id: fd.get('employee_id') ? +fd.get('employee_id') : null, password: fd.get('password') || '' };
+        return withBusy($('#member-form button[type=submit]'), '保存中…', async () => {
+          try {
+            if (admin) await api('admins/' + admin.id, { method: 'PUT', body: JSON.stringify(body) });
+            else await api('admins', { method: 'POST', body: JSON.stringify({ username: fd.get('username'), ...body }) });
+            toast('账号已保存', 'ok'); closeModal(); reload();
+          } catch (ex) { toast(ex.message, 'err'); }
+        });
       };
     }
 
-    function openAuthModal(target) {
-      const isOrg = target.kind === 'org';
-      const subject = isOrg ? target.node.name : target.admin.username;
-      const effMap = isOrg ? effectiveOf(target.node.id) : (target.admin.permissions || {});
-      const inheritMap = isOrg ? effectiveOf(target.node.parent_id) : baseOfAdmin(target.admin);
+    function openAuthModal(admin) {
+      const subject = admin.username;
       const values = {};
-      MENU_KEYS.forEach(k => { values[k] = effMap[k] || 'none'; });
+      MENU_KEYS.forEach(k => { values[k] = admin.permissions?.[k] || 'none'; });
       const opts = [['edit', '全部'], ['view', '只读'], ['none', '屏蔽']];
       const collapsed = new Set();
-      const locked = !isOrg && target.admin.is_super;
+      const locked = admin.is_super;
 
       function segHtml(keys) {
         const vals = keys.map(k => values[k]);
@@ -1475,11 +1946,11 @@ function renderUsers(root) {
         }).join('');
       }
       modal(`<div class="modal-head"><div><h3>菜单授权 · ${esc(subject)}</h3>
-          <small class="muted" style="font-size:12px">${locked ? '超级管理员始终拥有全部菜单权限' : (isOrg ? '设置该组织每个菜单的权限，未改动的菜单跟随上级' : '设置该组员每个菜单的权限，未改动的菜单跟随组织与角色')}</small>
+          <small class="muted" style="font-size:12px">${locked ? '超级管理员始终拥有全部菜单权限' : '直接设置该账号每个菜单的权限，点成什么样就是什么样'}</small>
         </div><button class="icon-btn" data-close>×</button></div>
         <div class="modal-body"><div class="menu-tree" id="menu-tree">${treeHtml()}</div></div>
         <div class="modal-foot" style="justify-content:flex-start">
-          ${editable && !locked ? `<button type="button" class="btn btn-outline btn-sm" id="auth-clear">${isOrg ? '清空本级授权' : '清空单独授权'}</button>` : ''}
+          ${editable && !locked ? '<button type="button" class="btn btn-outline btn-sm" id="auth-clear">全部设为屏蔽</button>' : ''}
           <div class="spacer"></div><button type="button" class="btn btn-outline" data-close>${editable ? '取消' : '关闭'}</button>
           ${editable && !locked ? '<button type="button" class="btn btn-primary" id="auth-save">保存授权</button>' : ''}
         </div>`, 'wide');
@@ -1496,33 +1967,25 @@ function renderUsers(root) {
       }
       function refresh() { $('#menu-tree').innerHTML = treeHtml(); bindSeg(); }
       bindSeg();
-      if ($('#auth-clear')) $('#auth-clear').onclick = async () => {
-        try {
-          const path = isOrg ? 'org/' + target.node.id + '/permissions' : 'admins/' + target.admin.id + '/permissions';
-          await api(path, { method: 'PUT', body: JSON.stringify({ permissions: {} }) });
-          toast('已清空授权', 'ok'); closeModal(); reload();
-        } catch (ex) { toast(ex.message, 'err'); }
+      if ($('#auth-clear')) $('#auth-clear').onclick = () => {
+        MENU_KEYS.forEach(k => { values[k] = 'none'; });
+        refresh();
       };
-      if ($('#auth-save')) $('#auth-save').onclick = async () => {
-        const permissions = {};
-        MENU_KEYS.forEach(k => {
-          if (values[k] !== (inheritMap[k] || 'none')) permissions[k] = values[k];
-        });
+      if ($('#auth-save')) $('#auth-save').onclick = () => withBusy($('#auth-save'), '保存中…', async () => {
         try {
-          if (isOrg) await api('org/' + target.node.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions }) });
-          else await api('admins/' + target.admin.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions }) });
+          await api('admins/' + admin.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions: values }) });
           toast('菜单授权已保存', 'ok'); closeModal(); reload();
         } catch (ex) { toast(ex.message, 'err'); }
-      };
+      });
     }
 
     function bindEvents() {
       $$('.org-node', root).forEach(el => el.onclick = (e) => {
-        if (e.target.closest('[data-org-auth], [data-org-edit], [data-org-del]')) return;
+        if (e.target.closest('[data-org-add], [data-org-edit], [data-org-del]')) return;
         state.orgUi.selected = +el.dataset.org; paint();
       });
-      $$('[data-org-auth]', root).forEach(b => b.onclick = (e) => {
-        e.stopPropagation(); openAuthModal({ kind: 'org', node: nodeById()[+b.dataset.orgAuth] });
+      $$('[data-org-add]', root).forEach(b => b.onclick = (e) => {
+        e.stopPropagation(); openOrgForm(null, +b.dataset.orgAdd);
       });
       $$('[data-org-edit]', root).forEach(b => b.onclick = (e) => {
         e.stopPropagation(); openOrgForm(nodeById()[+b.dataset.orgEdit]);
@@ -1535,13 +1998,12 @@ function renderUsers(root) {
           state.orgUi.selected = null; toast('组织已删除', 'ok'); reload();
         });
       });
-      if ($('#add-org', root)) $('#add-org', root).onclick = () => openOrgForm(null, state.orgUi.selected);
       if ($('#add-admin', root)) $('#add-admin', root).onclick = () => openMemberForm(null);
-      $$('[data-admin-auth]', root).forEach(b => b.onclick = () => openAuthModal({ kind: 'admin', admin: rows.find(a => a.id === +b.dataset.adminAuth) }));
+      $$('[data-admin-auth]', root).forEach(b => b.onclick = () => openAuthModal(rows.find(a => a.id === +b.dataset.adminAuth)));
       $$('[data-admin-edit]', root).forEach(b => b.onclick = () => openMemberForm(rows.find(a => a.id === +b.dataset.adminEdit)));
       $$('[data-admin-del]', root).forEach(b => b.onclick = () => {
         const a = rows.find(x => x.id === +b.dataset.adminDel);
-        confirmDelete(`确定删除组员「${a.username}」吗？`, async () => {
+        confirmDelete(`确定删除账号「${a.username}」吗？`, async () => {
           await api('admins/' + a.id, { method: 'DELETE' });
           toast('已删除', 'ok'); reload();
         });
@@ -1551,34 +2013,84 @@ function renderUsers(root) {
   }).catch(e => toast(e.message, 'err'));
 }
 
-/* ---------------- settings ---------------- */
-function renderSettings(root) {
-  root.innerHTML = `<div class="dash-grid">
-    <div class="card"><div class="card-head"><h3>修改登录密码</h3></div><div class="card-body">
-      <form id="pw-form">
-        <label class="field"><span>原密码</span><input type="password" name="old_password" required></label>
-        <label class="field"><span>新密码（至少 6 位）</span><input type="password" name="new_password" required></label>
-        <label class="field"><span>确认新密码</span><input type="password" name="confirm" required></label>
-        <button class="btn btn-primary" type="submit">保存新密码</button>
-      </form>
-    </div></div>
-    ${can('settings', 'edit') ? `<div class="card"><div class="card-head"><h3 style="color:#b91c1c">数据维护</h3></div><div class="card-body">
-      <p class="muted" style="font-size:13px">将清空当前所有业务数据，并从初始 Excel 表格《网络部设备信息登记.xlsx》重新导入。操作不可撤销。</p>
-      <div style="display:flex;gap:8px;max-width:420px"><input id="reset-confirm" placeholder="输入 RESET 以确认"><button class="btn btn-danger btn-sm" id="reset-btn">恢复初始数据</button></div>
-    </div></div>` : ''}
-  </div>`;
-  $('#pw-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const d = Object.fromEntries(new FormData(e.target));
-    if (d.new_password !== d.confirm) return toast('两次输入的新密码不一致', 'err');
-    await api('settings/password', { method: 'POST', body: JSON.stringify({ old_password: d.old_password, new_password: d.new_password }) });
-    e.target.reset(); toast('密码已修改，请妥善保管', 'ok');
-  };
-  if ($('#reset-btn')) $('#reset-btn').onclick = async () => {
-    if ($('#reset-confirm').value.trim() !== 'RESET') return toast('请输入 RESET 确认', 'err');
-    await api('reset', { method: 'POST', body: JSON.stringify({ confirm: 'RESET' }) });
-    toast('数据已恢复为初始 Excel 数据', 'ok'); $('#reset-confirm').value = '';
-  };
+/* ---------------- trash: 回收站（仅超管） ---------------- */
+function renderTrash(root) {
+  if (!state.user?.is_super) {
+    root.innerHTML = '<div class="card"><div class="empty">仅超级管理员可使用回收站。</div></div>';
+    return;
+  }
+  const ts = tstate('trash', { table: '', q: '', page: 1, size: 20 });
+  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
+  let qTimer;
+
+  async function load() {
+    try {
+      const p = new URLSearchParams({ page: ts.page, size: ts.size });
+      if (ts.table) p.set('table', ts.table);
+      if (ts.q) p.set('q', ts.q);
+      const res = await api('trash?' + p);
+      const counts = res.counts || {};
+      const totalAll = Object.values(counts).reduce((a, b) => a + b, 0);
+      const tabs = [['', '全部', totalAll]].concat(
+        Object.entries(res.tables || {}).map(([k, v]) => [k, v, counts[k] || 0]));
+      const pages = Math.max(1, Math.ceil((res.total || 0) / (res.size || 20)));
+      root.innerHTML = `<div class="card">
+        <div class="card-head"><div><h3>回收站</h3><small>业务台账删除后保留在此，可恢复或彻底删除；仅超级管理员可见</small></div>
+          <span class="badge badge-static b-muted">共 ${totalAll} 条</span></div>
+        <div class="toolbar">
+          <input class="search" id="trash-q" placeholder="搜索内容 / 编号 / 删除人…" value="${esc(ts.q)}">
+          <span class="spacer"></span>
+          <span class="muted" style="font-size:12px">当前 ${res.total || 0} 条</span>
+        </div>
+        <div style="padding:0 16px 12px;display:flex;flex-wrap:wrap;gap:6px">
+          ${tabs.map(([k, label, cnt]) => `<button type="button" class="chip ${ts.table === k ? 'active' : ''}" data-tab="${esc(k)}">${esc(label)} ${cnt}</button>`).join('')}
+        </div>
+        <div class="table-scroll"><table><thead><tr>
+          <th style="width:100px">类型</th><th>内容摘要</th><th style="width:240px">补充信息</th>
+          <th style="width:100px">删除人</th><th style="width:150px">删除时间</th><th style="width:160px">操作</th>
+        </tr></thead><tbody>
+          ${(res.rows || []).map(r => `<tr>
+            <td><span class="badge badge-static b-info">${esc(r.table_label)}</span></td>
+            <td><b>${esc(r.title)}</b><div class="muted" style="font-size:11px">#${r.id}</div></td>
+            <td><div class="remark-preview" title="${esc(r.extra || '')}">${esc(r.extra || '—')}</div></td>
+            <td>${esc(r.deleted_by || '—')}</td>
+            <td class="num muted">${esc(r.deleted_at)}</td>
+            <td class="actions"><button class="link-btn" data-restore="${esc(r.table)}|${r.id}">恢复</button><button class="link-btn danger" data-purge="${esc(r.table)}|${r.id}">彻底删除</button></td>
+          </tr>`).join('') || '<tr><td colspan="6" class="empty">回收站为空</td></tr>'}
+        </tbody></table></div>
+        <div class="card-body" style="display:flex;align-items:center;gap:10px;border-top:1px solid var(--border)">
+          <button class="btn btn-outline btn-sm" id="trash-prev" ${ts.page <= 1 ? 'disabled' : ''}>上一页</button>
+          <span class="muted" style="font-size:12px">第 ${ts.page} / ${pages} 页</span>
+          <button class="btn btn-outline btn-sm" id="trash-next" ${ts.page >= pages ? 'disabled' : ''}>下一页</button>
+        </div>
+      </div>`;
+      $('#trash-q').oninput = () => {
+        clearTimeout(qTimer);
+        qTimer = setTimeout(() => { ts.q = $('#trash-q').value.trim(); ts.page = 1; load(); }, 250);
+      };
+      $$('[data-tab]', root).forEach(b => b.onclick = () => { ts.table = b.dataset.tab; ts.page = 1; load(); });
+      $('#trash-prev').onclick = () => { if (ts.page > 1) { ts.page--; load(); } };
+      $('#trash-next').onclick = () => { if (ts.page < pages) { ts.page++; load(); } };
+      $$('[data-restore]', root).forEach(b => b.onclick = () => {
+        const [table, id] = b.dataset.restore.split('|');
+        withBusy(b, '恢复中…', async () => {
+          try {
+            await api('trash/restore', { method: 'POST', body: JSON.stringify({ table, id: +id }) });
+            toast('已恢复', 'ok'); load();
+          } catch (ex) { toast(ex.message, 'err'); }
+        });
+      });
+      $$('[data-purge]', root).forEach(b => b.onclick = () => {
+        const [table, id] = b.dataset.purge.split('|');
+        confirmDelete('彻底删除后无法恢复' + (table === 'reports' ? '，对应凭证图片也会清理' : '') + '，确定继续吗？', async () => {
+          await api('trash/' + encodeURIComponent(table) + '/' + id, { method: 'DELETE' });
+          toast('已彻底删除', 'ok'); load();
+        }, '此操作不可撤销，并会记入操作日志。');
+      });
+    } catch (e) { toast(e.message, 'err'); }
+  }
+  load();
 }
+
 
 start();

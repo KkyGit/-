@@ -30,7 +30,7 @@
       </form>
       <div class="login-hint">
         默认管理员账号：<code>admin</code> / <code>admin123</code><br>
-        登录后可在「系统设置」中修改密码
+        登录后可在右上角头像中修改密码
       </div>
     </div>
     <div class="login-footer">网络部设备与账号统一管理 · 数据本地存储</div>
@@ -60,13 +60,15 @@
         <a href="#lookup" data-view="lookup" class="nav-item"><i class="ico">⌕</i><span>客资查询</span></a>
         <div class="nav-group">客资管理</div>
         <a href="#leads" data-view="leads" class="nav-item"><i class="ico">☷</i><span>客资信息</span></a>
+        <div class="nav-group">组织人员</div>
+        <a href="#employees" data-view="employees" class="nav-item"><i class="ico">☺</i><span>人员管理</span></a>
+        <a href="#users" data-view="users" class="nav-item"><i class="ico">♟</i><span>账号管理</span></a>
         <div class="nav-group">系统</div>
-        <a href="#users" data-view="users" class="nav-item"><i class="ico">♟</i><span>组员管理</span></a>
         <a href="#options" data-view="options" class="nav-item"><i class="ico">☷</i><span>选项字典</span></a>
         <a href="#logs" data-view="logs" class="nav-item"><i class="ico">◷</i><span>操作日志</span></a>
-        <a href="#settings" data-view="settings" class="nav-item"><i class="ico">⚙</i><span>系统设置</span></a>
+        <a href="#trash" data-view="trash" class="nav-item"><i class="ico">♻</i><span>回收站</span><em id="nav-count-trash"></em></a>
       </nav>
-      <div class="sidebar-foot">v1.0 · 本地 SQLite 数据库</div>
+      <div class="sidebar-foot">v1.0 · MySQL 数据库</div>
     </aside>
 
     <div class="main-wrap">
@@ -77,10 +79,27 @@
           <span class="topbar-sub" id="page-sub"></span>
         </div>
         <div class="topbar-right">
-          <a class="btn btn-outline btn-sm" href="/api/export/xlsx" download>⇩ 导出 Excel</a>
-          <span class="role-tag" id="role-tag"></span>
-          <div class="admin-chip" id="admin-chip"></div>
-          <button class="btn btn-ghost btn-sm" id="logout-btn">退出登录</button>
+          <div class="user-menu" id="notif-menu">
+            <button type="button" class="bell-btn" id="notif-btn" title="消息通知">
+              <span>🔔</span><em class="notif-badge hidden" id="notif-badge">0</em>
+            </button>
+            <div class="notif-panel hidden" id="notif-panel">
+              <div class="notif-head"><b>消息通知</b><button type="button" class="link-btn" id="notif-read-all">全部已读</button></div>
+              <div class="notif-list" id="notif-list"></div>
+            </div>
+          </div>
+          <div class="user-menu" id="user-menu">
+            <button type="button" class="avatar-btn" id="avatar-btn" title="个人菜单">
+              <span class="avatar" id="avatar-char">?</span>
+              <span class="admin-name" id="admin-chip"></span>
+              <span class="caret">▾</span>
+            </button>
+            <div class="user-dropdown hidden" id="user-dropdown">
+              <div class="user-dropdown-head"><b id="user-drop-name"></b><span class="role-tag" id="role-tag"></span></div>
+              <button type="button" class="user-drop-item" id="change-pw-btn">修改登录密码</button>
+              <button type="button" class="user-drop-item danger" id="logout-btn">退出登录</button>
+            </div>
+          </div>
         </div>
       </header>
       <main id="view-root" class="view-root"></main>

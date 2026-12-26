@@ -56,18 +56,28 @@ PERM_NAMES = {
     "dashboard": "仪表盘", "devices": "设备账号", "sims": "手机卡", "wechats": "微信号",
     "notes": "备注日志", "cancelled": "注销卡", "options": "选项字典",
     "reports": "客资上报", "review": "客资列表", "leads": "客资信息", "lookup": "客资查询",
-    "logs": "操作日志", "settings": "系统设置", "users": "组员管理",
+    "employees": "人员管理", "departments": "部门管理", "logs": "操作日志", "users": "账号管理",
+}
+# 支持软删除的业务台账：表名 -> (显示名称, 回收站摘要字段)
+TRASH_TABLES = {
+    "devices": ("设备账号", "device_no"),
+    "sims": ("手机卡", "card_no"),
+    "wechats": ("微信号", "wechat_id"),
+    "notes": ("备注日志", "note_date"),
+    "cancelled": ("注销卡", "phone"),
+    "reports": ("客资上报", "remark"),
+    "leads": ("客资信息", "contact"),
 }
 PERM_KEYS = list(PERM_NAMES.keys())
 DEFAULT_ROLES = {
     "super_admin": ("超级管理员", "全部菜单与操作权限，含账号权限管理", {k: "edit" for k in PERM_KEYS}),
-    "operator": ("运营管理员", "可查看并编辑业务数据，不能管理账号权限与系统设置", {
+    "operator": ("运营管理员", "可查看并编辑业务数据，不能管理账号权限", {
         "dashboard": "view", "devices": "edit", "sims": "edit", "wechats": "edit",
-        "notes": "edit", "cancelled": "edit", "options": "edit", "reports": "edit", "review": "none", "leads": "none", "lookup": "edit", "logs": "view",
+        "notes": "edit", "cancelled": "edit", "options": "edit", "reports": "edit", "review": "none", "leads": "none", "lookup": "edit", "employees": "view", "departments": "view", "logs": "view",
     }),
     "viewer": ("只读查看", "仅可查看业务数据，不能新增、编辑、删除或改状态", {
         "dashboard": "view", "devices": "view", "sims": "view", "wechats": "view",
-        "notes": "view", "cancelled": "view", "reports": "view", "review": "none", "leads": "none", "lookup": "none",
+        "notes": "view", "cancelled": "view", "reports": "view", "review": "none", "leads": "none", "lookup": "none", "employees": "none", "departments": "none",
     }),
 }
 
@@ -231,12 +241,12 @@ def table_columns(conn, table):
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION", (table,)).fetchall()]
 
 
-def ensure_index(conn, name, table, col):
+def ensure_index(conn, name, table, col, unique=False):
     exists = conn.execute(
         "SELECT 1 FROM information_schema.STATISTICS "
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s LIMIT 1", (table, name)).fetchone()
     if not exists:
-        conn.execute("CREATE INDEX %s ON %s(%s)" % (name, table, col))
+        conn.execute("CREATE %sINDEX %s ON %s(%s)" % ("UNIQUE " if unique else "", name, table, col))
 
 
 def hash_pw(password, salt=None):
@@ -322,12 +332,9 @@ def ensure_org_tree(conn):
     rebuilt = not conn.execute("SELECT 1 FROM org_units WHERE parent_id=?", (rid,)).fetchone()
     if rebuilt:
         for name, desc, perms, order in DEFAULT_ORG_TREE:
-            oid = conn.execute(
+            conn.execute(
                 "INSERT INTO org_units(parent_id,name,description,sort_order,created_at) VALUES(?,?,?,?,?)",
-                (rid, name, desc, order, t)).lastrowid
-            for k, v in perms.items():
-                conn.execute("INSERT OR REPLACE INTO org_permissions(org_id,menu_key,level) VALUES(?,?,?)",
-                             (oid, k, v))
+                (rid, name, desc, order, t))
     conn.execute("UPDATE admins SET org_id=? WHERE org_id IS NULL OR org_id NOT IN (SELECT id FROM org_units)", (rid,))
     if rebuilt:
         by_code = {code: conn.execute(
@@ -339,6 +346,111 @@ def ensure_org_tree(conn):
             if a["code"] in by_code:
                 conn.execute("UPDATE admins SET org_id=? WHERE id=?", (by_code[a["code"]], a["id"]))
     return rid
+
+
+def ensure_departments(conn):
+    """首次初始化公司级部门树，并把现有网络部组织与人员挂到「网络部」部门下。"""
+    if conn.execute("SELECT 1 FROM departments LIMIT 1").fetchone():
+        return
+    t = now()
+    cid = conn.execute(
+        "INSERT INTO departments(parent_id,name,code,level,status,sort_order,created_at,updated_at) "
+        "VALUES(NULL,'公司','COMPANY','公司','启用',0,?,?)", (t, t)).lastrowid
+    did = conn.execute(
+        "INSERT INTO departments(parent_id,name,code,level,status,sort_order,created_at,updated_at) "
+        "VALUES(?,'网络部','NETWORK','部门','启用',1,?,?)", (cid, t, t)).lastrowid
+    conn.execute("UPDATE org_units SET dept_id=? WHERE parent_id IS NULL", (did,))
+    conn.execute("UPDATE employees SET dept_id=? WHERE dept_id IS NULL", (did,))
+
+
+def sync_dept_orgs(conn):
+    """把公司部门树（除「公司」根节点）按原层级镜像为权限组织树的部门/小组节点。
+
+    org_units 中 dept_id 非空的节点由 departments 驱动；
+    其余节点是部门/小组下自建的权限组。
+    """
+    t = now()
+    depts = [dict(r) for r in conn.execute(
+        "SELECT id, parent_id, name, level, sort_order FROM departments WHERE level<>'公司' ORDER BY sort_order, id").fetchall()]
+    by_id = {d["id"]: d for d in depts}
+    def depth(d):
+        n, k, seen = d, 0, set()
+        while n and n["parent_id"] in by_id and n["parent_id"] not in seen and k < 20:
+            seen.add(n["parent_id"]); k += 1; n = by_id[n["parent_id"]]
+        return k
+    depts.sort(key=lambda d: (depth(d), d["sort_order"], d["id"]))
+    org_by_dept = {}
+    for d in depts:
+        parent_org = org_by_dept.get(d["parent_id"]) if d["parent_id"] else None
+        row = conn.execute("SELECT id, parent_id, name FROM org_units WHERE dept_id=?", (d["id"],)).fetchone()
+        if row:
+            if row["name"] != d["name"] or row["parent_id"] != parent_org:
+                conn.execute("UPDATE org_units SET name=?, parent_id=? WHERE id=?",
+                             (d["name"], parent_org, row["id"]))
+            org_by_dept[d["id"]] = row["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO org_units(parent_id,dept_id,name,description,sort_order,created_at) VALUES(?,?,?,?,?,?)",
+                (parent_org, d["id"], d["name"], "由人员管理部门树同步", d["sort_order"], t))
+            org_by_dept[d["id"]] = cur.lastrowid
+
+
+def legacy_compute_perms(conn, org_id, direct, role_id=None):
+    """旧版「角色→组织→个人」继承算法，仅用于一次性迁移到账号独立授权。"""
+    perms = {}
+    role = conn.execute("SELECT code, permissions FROM roles WHERE id=?", (role_id,)).fetchone() if role_id else None
+    if not role:
+        role = conn.execute("SELECT code, permissions FROM roles WHERE code='viewer'").fetchone()
+    if role and role["code"] == "super_admin":
+        return {k: "edit" for k in PERM_KEYS}
+    if role:
+        try:
+            rperms = json.loads(role["permissions"] or "{}")
+        except Exception:
+            rperms = {}
+        for k, v in rperms.items():
+            if k in PERM_KEYS and v in ("view", "edit", "none"):
+                perms[k] = None if v == "none" else v
+    chain, cur, seen = [], org_id, set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        o = conn.execute("SELECT id, parent_id FROM org_units WHERE id=?", (cur,)).fetchone()
+        if not o:
+            break
+        chain.append(cur)
+        cur = o["parent_id"]
+    for oid in reversed(chain):
+        src = {r["menu_key"]: r["level"] for r in conn.execute(
+            "SELECT menu_key, level FROM org_permissions WHERE org_id=?", (oid,))}
+        for k, v in src.items():
+            lv = merge_level(perms.get(k), v)
+            if lv:
+                perms[k] = lv
+            else:
+                perms.pop(k, None)
+    for k, v in (direct or {}).items():
+        if v == "none":
+            perms.pop(k, None)
+        elif v in ("view", "edit"):
+            perms[k] = v
+    return {k: (perms.get(k) or "none") for k in PERM_KEYS}
+
+
+def migrate_admin_permissions(conn):
+    """一次性把每个账号当前生效权限固化到 admin_permissions，之后权限只由账号自身决定。"""
+    if conn.execute("SELECT 1 FROM sys_meta WHERE k='perms_v2'").fetchone():
+        return
+    for a in conn.execute("SELECT id, role_id, org_id FROM admins").fetchall():
+        role = conn.execute("SELECT code FROM roles WHERE id=?", (a["role_id"],)).fetchone() if a["role_id"] else None
+        if role and role["code"] == "super_admin":
+            continue
+        direct = {r["menu_key"]: r["level"] for r in conn.execute(
+            "SELECT menu_key, level FROM admin_permissions WHERE admin_id=?", (a["id"],))}
+        perms = legacy_compute_perms(conn, a["org_id"], direct, a["role_id"])
+        conn.execute("DELETE FROM admin_permissions WHERE admin_id=?", (a["id"],))
+        for k, v in perms.items():
+            conn.execute("INSERT INTO admin_permissions(admin_id,menu_key,level) VALUES(?,?,?)", (a["id"], k, v))
+    conn.execute("INSERT INTO sys_meta(k,v) VALUES('perms_v2','1')")
 
 
 def init_schema(conn):
@@ -363,6 +475,7 @@ def init_schema(conn):
     CREATE TABLE IF NOT EXISTS org_units (
         id INTEGER PRIMARY KEY AUTO_INCREMENT,
         parent_id INTEGER,
+        dept_id INTEGER,
         name VARCHAR(191) NOT NULL,
         description VARCHAR(500) NOT NULL DEFAULT '',
         sort_order INTEGER NOT NULL DEFAULT 0,
@@ -432,6 +545,8 @@ def init_schema(conn):
         username VARCHAR(191) NOT NULL DEFAULT '',
         review_status VARCHAR(32) NOT NULL DEFAULT 'pending', review_note VARCHAR(2000) NOT NULL DEFAULT '',
         reviewed_by VARCHAR(191) NOT NULL DEFAULT '', reviewed_at VARCHAR(32) NOT NULL DEFAULT '',
+        assigned_to VARCHAR(191) NOT NULL DEFAULT '', assigned_by VARCHAR(191) NOT NULL DEFAULT '',
+        assigned_at VARCHAR(32) NOT NULL DEFAULT '',
         created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS leads (
@@ -442,6 +557,30 @@ def init_schema(conn):
         ip_region VARCHAR(255) NOT NULL DEFAULT '', situation VARCHAR(2000) NOT NULL DEFAULT '',
         dock_person VARCHAR(255) NOT NULL DEFAULT '', status VARCHAR(255) NOT NULL DEFAULT '',
         remark VARCHAR(2000) NOT NULL DEFAULT '', created_by VARCHAR(191) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS employees (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        name VARCHAR(191) NOT NULL DEFAULT '',
+        employee_no VARCHAR(64) NOT NULL DEFAULT '',
+        org_id INTEGER,
+        dept_id INTEGER,
+        position VARCHAR(191) NOT NULL DEFAULT '',
+        phone VARCHAR(64) NOT NULL DEFAULT '',
+        status VARCHAR(32) NOT NULL DEFAULT '在职',
+        hire_date VARCHAR(32) NOT NULL DEFAULT '',
+        leave_date VARCHAR(32) NOT NULL DEFAULT '',
+        remark VARCHAR(2000) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS departments (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        parent_id INTEGER,
+        name VARCHAR(191) NOT NULL,
+        code VARCHAR(64) NOT NULL DEFAULT '',
+        level VARCHAR(32) NOT NULL DEFAULT '部门',
+        status VARCHAR(32) NOT NULL DEFAULT '启用',
+        sort_order INTEGER NOT NULL DEFAULT 0,
         created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS options (
@@ -456,10 +595,51 @@ def init_schema(conn):
         entity_id VARCHAR(64) NOT NULL DEFAULT '', detail VARCHAR(2000) NOT NULL DEFAULT '',
         created_at VARCHAR(32) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS sys_meta (
+        k VARCHAR(64) PRIMARY KEY, v VARCHAR(191) NOT NULL DEFAULT ''
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        recipient VARCHAR(191) NOT NULL,
+        ntype VARCHAR(32) NOT NULL DEFAULT '',
+        title VARCHAR(191) NOT NULL DEFAULT '',
+        content VARCHAR(500) NOT NULL DEFAULT '',
+        report_id INTEGER,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     """)
+    for tbl in TRASH_TABLES:
+        cols = table_columns(conn, tbl)
+        if "deleted_at" not in cols:
+            conn.execute("ALTER TABLE %s ADD COLUMN deleted_at VARCHAR(32)" % tbl)
+        if "deleted_by" not in cols:
+            conn.execute("ALTER TABLE %s ADD COLUMN deleted_by VARCHAR(191) NOT NULL DEFAULT ''" % tbl)
+        ensure_index(conn, "idx_%s_deleted" % tbl, tbl, "deleted_at")
+    ensure_index(conn, "idx_notifications_recipient", "notifications", "recipient")
+    ensure_index(conn, "idx_notifications_read", "notifications", "is_read")
     ensure_index(conn, "idx_leads_date", "leads", "lead_date")
     ensure_index(conn, "idx_leads_contact", "leads", "contact")
+    ensure_index(conn, "idx_employees_no", "employees", "employee_no")
+    ensure_index(conn, "idx_employees_org", "employees", "org_id")
+    ensure_index(conn, "idx_employees_status", "employees", "status")
+    emp_cols = table_columns(conn, "employees")
+    if "dept_id" not in emp_cols:
+        conn.execute("ALTER TABLE employees ADD COLUMN dept_id INTEGER")
+    if "role_in_dept" not in emp_cols:
+        conn.execute("ALTER TABLE employees ADD COLUMN role_in_dept VARCHAR(64) NOT NULL DEFAULT ''")
+    for i, v in enumerate(("组长", "组员")):
+        conn.execute("INSERT OR IGNORE INTO options(category,value,sort_order) VALUES('角色身份',?,?)", (v, i))
+    org_cols = table_columns(conn, "org_units")
+    if "dept_id" not in org_cols:
+        conn.execute("ALTER TABLE org_units ADD COLUMN dept_id INTEGER")
+    ensure_index(conn, "idx_employees_dept", "employees", "dept_id")
+    ensure_index(conn, "idx_departments_parent", "departments", "parent_id")
+    ensure_index(conn, "idx_departments_code", "departments", "code")
     admin_cols = table_columns(conn, "admins")
+    if "employee_id" not in admin_cols:
+        conn.execute("ALTER TABLE admins ADD COLUMN employee_id INTEGER")
+    ensure_index(conn, "uq_admins_employee", "admins", "employee_id", unique=True)
     if "role_id" not in admin_cols:
         conn.execute("ALTER TABLE admins ADD COLUMN role_id INTEGER")
     if "org_id" not in admin_cols:
@@ -473,7 +653,10 @@ def init_schema(conn):
     for col, ddl in (("review_status", "VARCHAR(32) NOT NULL DEFAULT 'pending'"),
                      ("review_note", "VARCHAR(2000) NOT NULL DEFAULT ''"),
                      ("reviewed_by", "VARCHAR(191) NOT NULL DEFAULT ''"),
-                     ("reviewed_at", "VARCHAR(32) NOT NULL DEFAULT ''")):
+                     ("reviewed_at", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                     ("assigned_to", "VARCHAR(191) NOT NULL DEFAULT ''"),
+                     ("assigned_by", "VARCHAR(191) NOT NULL DEFAULT ''"),
+                     ("assigned_at", "VARCHAR(32) NOT NULL DEFAULT ''")):
         if col not in report_cols:
             conn.execute("ALTER TABLE reports ADD COLUMN %s %s" % (col, ddl))
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -495,6 +678,12 @@ def init_schema(conn):
         if "lookup" not in perms:
             perms["lookup"] = "edit" if r["code"] in ("super_admin", "operator") else "none"
             changed = True
+        if "employees" not in perms:
+            perms["employees"] = "edit" if r["code"] == "super_admin" else ("view" if r["code"] == "operator" else "none")
+            changed = True
+        if "departments" not in perms:
+            perms["departments"] = "edit" if r["code"] == "super_admin" else ("view" if r["code"] == "operator" else "none")
+            changed = True
         if changed:
             conn.execute("UPDATE roles SET permissions=? WHERE id=?",
                          (json.dumps(perms, ensure_ascii=False), r["id"]))
@@ -508,6 +697,9 @@ def init_schema(conn):
     super_id = conn.execute("SELECT id FROM roles WHERE code='super_admin'").fetchone()["id"]
     conn.execute("UPDATE admins SET role_id=? WHERE role_id IS NULL", (super_id,))
     org_id = ensure_org_tree(conn)
+    ensure_departments(conn)
+    sync_dept_orgs(conn)
+    migrate_admin_permissions(conn)
     if not conn.execute("SELECT 1 FROM admins LIMIT 1").fetchone():
         salt, h = hash_pw(DEFAULT_PASSWORD)
         conn.execute("INSERT INTO admins(username, salt, password_hash, role_id, org_id, created_at) VALUES(?,?,?,?,?,?)",
@@ -543,6 +735,23 @@ def load_seed(conn):
 def audit(conn, admin, action, entity, entity_id="", detail=""):
     conn.execute("INSERT INTO audit_logs(admin, action, entity, entity_id, detail, created_at) VALUES(?,?,?,?,?,?)",
                  (admin, action, entity, str(entity_id), detail, now()))
+
+
+def notify(conn, recipient, ntype, title, content="", report_id=None):
+    if not recipient:
+        return
+    conn.execute(
+        "INSERT INTO notifications(recipient,ntype,title,content,report_id,is_read,created_at) VALUES(?,?,?,?,?,0,?)",
+        (recipient, ntype, title, content, report_id, now()))
+
+
+def notify_super_admins(conn, exclude="", ntype="", title="", content="", report_id=None):
+    rows = conn.execute(
+        "SELECT DISTINCT a.username FROM admins a JOIN roles r ON r.id=a.role_id "
+        "WHERE r.code='super_admin'").fetchall()
+    for r in rows:
+        if r["username"] != exclude:
+            notify(conn, r["username"], ntype, title, content, report_id)
 
 
 class APIError(Exception):
@@ -607,62 +816,41 @@ class Handler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         return self.cookie_token()
 
-    def compute_perms(self, conn, org_id, direct, role_id=None, org_overrides=None):
-        perms = {}
-        role = conn.execute("SELECT code, permissions FROM roles WHERE id=?", (role_id,)).fetchone() if role_id else None
-        if not role:
-            role = conn.execute("SELECT code, permissions FROM roles WHERE code='viewer'").fetchone()
+    def compute_perms(self, conn, direct, role_id=None):
+        """权限只由账号自身菜单树决定，不再继承组织或角色；角色仅作新建账号模板。"""
+        role = conn.execute("SELECT code FROM roles WHERE id=?", (role_id,)).fetchone() if role_id else None
         if role and role["code"] == "super_admin":
             return {k: "edit" for k in PERM_KEYS}
-        if role:
-            try:
-                rperms = json.loads(role["permissions"] or "{}")
-            except Exception:
-                rperms = {}
-            for k, v in rperms.items():
-                if k in PERM_KEYS and v in ("view", "edit", "none"):
-                    perms[k] = None if v == "none" else v
-        chain, cur, seen = [], org_id, set()
-        while cur and cur not in seen:
-            seen.add(cur)
-            o = conn.execute("SELECT id, parent_id FROM org_units WHERE id=?", (cur,)).fetchone()
-            if not o:
-                break
-            chain.append(cur)
-            cur = o["parent_id"]
-        for oid in reversed(chain):
-            src = org_overrides.get(oid) if org_overrides and oid in org_overrides else None
-            if src is None:
-                src = {r["menu_key"]: r["level"] for r in conn.execute(
-                    "SELECT menu_key, level FROM org_permissions WHERE org_id=?", (oid,))}
-            for k, v in src.items():
-                lv = merge_level(perms.get(k), v)
-                if lv:
-                    perms[k] = lv
-                else:
-                    perms.pop(k, None)
+        perms = {k: "none" for k in PERM_KEYS}
         for k, v in (direct or {}).items():
-            if v == "none":
-                perms.pop(k, None)
-            elif v in ("view", "edit"):
+            if k in PERM_KEYS and v in ("view", "edit", "none"):
                 perms[k] = v
         return perms
 
     def resolve_permissions(self, conn, row):
-        return self.compute_perms(conn, row["org_id"], self.direct_permissions(conn, row["id"]), row["role_id"])
+        return self.compute_perms(conn, self.direct_permissions(conn, row["id"]), row["role_id"])
 
     def direct_permissions(self, conn, admin_id):
         return {r["menu_key"]: r["level"] for r in conn.execute(
             "SELECT menu_key, level FROM admin_permissions WHERE admin_id=?", (admin_id,))}
 
-    def ensure_self_keeps_users(self, conn, admin, org_overrides=None, direct_override=None, org_id=None, role_id=None):
+    def ensure_self_keeps_users(self, conn, admin, direct_override=None, role_id=None):
         if admin["is_super"]:
             return
         direct = direct_override if direct_override is not None else self.direct_permissions(conn, admin["id"])
-        perms = self.compute_perms(conn, admin["org_id"] if org_id is None else org_id, direct,
-                                   admin["role_id"] if role_id is None else role_id, org_overrides)
+        perms = self.compute_perms(conn, direct, admin["role_id"] if role_id is None else role_id)
         if not perms.get("users"):
-            raise APIError(400, "不能移除当前账号自身的「组员管理」权限")
+            raise APIError(400, "不能移除当前账号自身的「账号管理」权限")
+
+    def require_editable_target(self, conn, admin, uid):
+        target = conn.execute(
+            "SELECT a.username, r.code FROM admins a LEFT JOIN roles r ON r.id=a.role_id WHERE a.id=?", (uid,)
+        ).fetchone()
+        if not target:
+            raise APIError(404, "管理员不存在")
+        if target["code"] == "super_admin" and not admin["is_super"]:
+            raise APIError(403, "只有超级管理员可以修改超级管理员账号")
+        return target
 
     def admin_info(self, conn, row, include_plain=False):
         role = conn.execute("SELECT code, name FROM roles WHERE id=?",
@@ -670,12 +858,15 @@ class Handler(BaseHTTPRequestHandler):
         is_super = bool(role and role["code"] == "super_admin")
         org = conn.execute("SELECT name FROM org_units WHERE id=?",
                            (row["org_id"],)).fetchone() if row["org_id"] else None
+        emp = conn.execute("SELECT name FROM employees WHERE id=?",
+                           (row["employee_id"],)).fetchone() if row["employee_id"] else None
         perms = {k: "edit" for k in PERM_KEYS} if is_super else self.resolve_permissions(conn, row)
         info = {
             "id": row["id"], "username": row["username"], "role_id": row["role_id"],
             "role_code": role["code"] if role else "",
             "role_name": role["name"] if role else "未分配角色",
             "org_id": row["org_id"], "org_name": org["name"] if org else "未分配组织",
+            "employee_id": row["employee_id"], "employee_name": emp["name"] if emp else "",
             "permissions": perms,
             "is_super": is_super,
         }
@@ -688,7 +879,7 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return None
         row = conn.execute(
-            """SELECT a.id, a.username, a.role_id, a.org_id FROM sessions s JOIN admins a ON a.id=s.admin_id
+            """SELECT a.id, a.username, a.role_id, a.org_id, a.employee_id FROM sessions s JOIN admins a ON a.id=s.admin_id
                WHERE s.token=? AND s.expires_at>?""", (token, now())
         ).fetchone()
         return self.admin_info(conn, row) if row else None
@@ -702,7 +893,7 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def require_perm(admin, key, level="view"):
         p = admin["permissions"].get(key)
-        if not p:
+        if not p or p == "none":
             raise APIError(403, "当前账号没有「%s」的访问权限" % PERM_NAMES.get(key, key))
         if level == "edit" and p != "edit":
             raise APIError(403, "当前账号对「%s」只有只读权限" % PERM_NAMES.get(key, key))
@@ -713,6 +904,15 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         s = str(val).replace("\x00", "").strip()
         return s[:max_len]
+
+    def soft_delete(self, conn, admin, table, rid, label, detail=""):
+        cur = conn.execute(
+            "UPDATE %s SET deleted_at=?, deleted_by=? WHERE id=? AND deleted_at IS NULL" % table,
+            (now(), admin["username"], rid))
+        if not cur.rowcount:
+            raise APIError(404, "记录不存在或已删除")
+        audit(conn, admin["username"], "删除", label, rid, detail)
+        conn.commit()
 
     def fields_from(self, body, names):
         return {f: self.clean(body.get(f, "")) for f in names}
@@ -728,7 +928,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": e.message}, e.code)
         except Exception as e:
             self.log_error("GET %s failed: %r", self.path, e)
-            self.send_json({"ok": False, "error": "服务器内部错误: %s" % e}, 500)
+            self.send_json({"ok": False, "error": "服务器处理失败（500），请稍后重试或联系管理员"}, 500)
 
     def do_POST(self):
         self.mutate("POST")
@@ -749,7 +949,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": e.message}, e.code)
         except Exception as e:
             self.log_error("%s %s failed: %r", method, self.path, e)
-            self.send_json({"ok": False, "error": "服务器内部错误: %s" % e}, 500)
+            self.send_json({"ok": False, "error": "服务器处理失败（500），请稍后重试或联系管理员"}, 500)
 
     def dispatch(self, method):
         parsed = urllib.parse.urlparse(self.path)
@@ -812,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
         if root == "review":
             if not admin["is_super"]:
                 raise APIError(403, "仅超级管理员可查看并审核客资列表")
-            return self.review_api(conn, method, admin, sub, q)
+            return self.review_api(conn, method, admin, sub, sub2, q)
         if root == "leads":
             if not admin["is_super"]:
                 raise APIError(403, "仅超级管理员可查看并维护客资信息")
@@ -827,6 +1027,22 @@ class Handler(BaseHTTPRequestHandler):
             rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
                                 (min(int(q.get("limit", 100)), 500),)).fetchall()
             return self.send_json({"ok": True, "rows": [dict(r) for r in rows]})
+        if root == "trash":
+            return self.trash_api(conn, method, admin, sub, sub2, q)
+        if root == "notifications":
+            return self.notifications_api(conn, method, admin, sub)
+        if root == "departments":
+            # 部门树已并入「人员管理」页面，人员管理权限同样可读写部门树
+            levels = ("view", "edit") if method == "GET" else ("edit",)
+            if not any(admin["permissions"].get(k) in levels for k in ("departments", "employees")):
+                msg = ("当前账号对「%s」只有只读权限" % PERM_NAMES["employees"]) \
+                    if admin["permissions"].get("employees") == "view" \
+                    else ("当前账号没有「%s」的访问权限" % PERM_NAMES["employees"])
+                raise APIError(403, msg)
+            return self.departments_api(conn, method, admin, sub)
+        if root == "employees":
+            self.require_perm(admin, "employees", "view" if method == "GET" else "edit")
+            return self.employees_api(conn, method, admin, sub)
         if root == "admins":
             self.require_perm(admin, "users", "view" if method == "GET" else "edit")
             return self.admins_api(conn, method, admin, sub, sub2)
@@ -838,21 +1054,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.roles_api(conn, method, admin, sub)
         if root == "settings" and sub == "password" and method == "POST":
             return self.change_password(conn, admin)
-        if root == "reset" and method == "POST":
-            self.require_perm(admin, "settings", "edit")
-            body = self.read_json()
-            if body.get("confirm") != "RESET":
-                raise APIError(400, "请输入 RESET 确认重置")
-            conn.execute("DELETE FROM devices")
-            conn.execute("DELETE FROM sims")
-            conn.execute("DELETE FROM wechats")
-            conn.execute("DELETE FROM notes")
-            conn.execute("DELETE FROM cancelled")
-            conn.execute("DELETE FROM options")
-            load_seed(conn)
-            audit(conn, admin["username"], "重置数据", "system", "", "恢复为 Excel 初始数据")
-            conn.commit()
-            return self.send_json({"ok": True})
         if root == "export" and sub == "xlsx" and method == "GET":
             if not any(admin["permissions"].get(k) for k in ("devices", "sims", "wechats", "cancelled")):
                 raise APIError(403, "当前账号没有数据导出权限")
@@ -945,9 +1146,9 @@ class Handler(BaseHTTPRequestHandler):
     def org_api(self, conn, method, admin, sub, sub2):
         if method == "GET" and not sub:
             nodes = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM org_units ORDER BY sort_order, id")}
+            dept_levels = {r["id"]: r["level"] for r in conn.execute("SELECT id, level FROM departments")}
             for oid, node in nodes.items():
-                node["permissions"] = {r["menu_key"]: r["level"] for r in conn.execute(
-                    "SELECT menu_key, level FROM org_permissions WHERE org_id=?", (oid,))}
+                node["dept_level"] = dept_levels.get(node["dept_id"], "") if node["dept_id"] else ""
                 node["admin_count"] = conn.execute("SELECT COUNT(*) FROM admins WHERE org_id=?", (oid,)).fetchone()[0]
             children = {}
             for oid, node in nodes.items():
@@ -980,54 +1181,53 @@ class Handler(BaseHTTPRequestHandler):
             parent_id = int(body.get("parent_id") or 0) or None
             desc = self.clean(body.get("description", ""), 200)
             if not name:
-                raise APIError(400, "组织名称不能为空")
-            if parent_id and not conn.execute("SELECT 1 FROM org_units WHERE id=?", (parent_id,)).fetchone():
-                raise APIError(400, "上级组织不存在")
-            order = conn.execute("SELECT COALESCE(MAX(sort_order),0)+1 FROM org_units WHERE parent_id IS ?",
-                                 (parent_id,)).fetchone()[0]
+                raise APIError(400, "权限组名称不能为空")
+            if not parent_id:
+                raise APIError(400, "请在具体部门下新增权限组，不能直接新增顶层组织")
+            parent = conn.execute("SELECT id, dept_id, parent_id FROM org_units WHERE id=?", (parent_id,)).fetchone()
+            if not parent:
+                raise APIError(400, "上级部门不存在")
+            if parent["dept_id"] is None:
+                raise APIError(400, "只能在部门下新增权限组，组下不可再建下级")
+            d = conn.execute("SELECT level FROM departments WHERE id=?", (parent["dept_id"],)).fetchone()
+            if d and d["level"] == "小组":
+                raise APIError(400, "小组为最末级，不能在小组下新增权限组")
+            if parent_id is None:
+                order = conn.execute("SELECT COALESCE(MAX(sort_order),0)+1 FROM org_units WHERE parent_id IS NULL").fetchone()[0]
+            else:
+                order = conn.execute("SELECT COALESCE(MAX(sort_order),0)+1 FROM org_units WHERE parent_id=?",
+                                     (parent_id,)).fetchone()[0]
             cur = conn.execute("INSERT INTO org_units(parent_id,name,description,sort_order,created_at) VALUES(?,?,?,?,?)",
                                (parent_id, name, desc, order, now()))
-            audit(conn, admin["username"], "新增组织", "org", cur.lastrowid, name)
+            audit(conn, admin["username"], "新增权限组", "org", cur.lastrowid, name)
             conn.commit()
             return self.send_json({"ok": True, "id": cur.lastrowid})
         if method == "PUT" and sub and sub2 == "permissions":
-            oid = int(sub)
-            if not conn.execute("SELECT 1 FROM org_units WHERE id=?", (oid,)).fetchone():
-                raise APIError(404, "组织不存在")
-            body = self.read_json()
-            perms = self.validate_perms(body.get("permissions", {}), admin)
-            self.ensure_self_keeps_users(conn, admin, org_overrides={oid: perms})
-            conn.execute("DELETE FROM org_permissions WHERE org_id=?", (oid,))
-            for k, v in perms.items():
-                conn.execute("INSERT INTO org_permissions(org_id,menu_key,level) VALUES(?,?,?)", (oid, k, v))
-            name = conn.execute("SELECT name FROM org_units WHERE id=?", (oid,)).fetchone()["name"]
-            audit(conn, admin["username"], "组织授权", "org", oid,
-                  name + "：" + ", ".join(f"{PERM_NAMES[k]}:{v}" for k, v in perms.items()) or "清空本级授权")
-            conn.commit()
-            return self.send_json({"ok": True})
+            raise APIError(405, "组织不再参与授权，请在「账号管理」中给账号单独授权")
         if method == "PUT" and sub:
             oid = int(sub)
             row = conn.execute("SELECT * FROM org_units WHERE id=?", (oid,)).fetchone()
             if not row:
                 raise APIError(404, "组织不存在")
+            if row["dept_id"] is not None:
+                raise APIError(400, "部门节点由人员管理部门树同步，请在人员管理中改名或调整")
             body = self.read_json()
             name = self.clean(body.get("name", row["name"]), 60)
             desc = self.clean(body.get("description", row["description"]), 200)
             parent_id = int(body["parent_id"] or 0) or None if "parent_id" in body else row["parent_id"]
-            if parent_id == oid:
-                raise APIError(400, "上级组织无效")
-            if parent_id is not None and not conn.execute("SELECT 1 FROM org_units WHERE id=?", (parent_id,)).fetchone():
-                raise APIError(400, "上级组织不存在")
-            cur_id, seen = parent_id, set()
-            while cur_id and cur_id not in seen:
-                if cur_id == oid:
-                    raise APIError(400, "不能将组织移动到自身下级")
-                seen.add(cur_id)
-                p = conn.execute("SELECT parent_id FROM org_units WHERE id=?", (cur_id,)).fetchone()
-                cur_id = p["parent_id"] if p else None
+            if not parent_id:
+                raise APIError(400, "权限组必须挂在某个部门下")
+            parent = conn.execute("SELECT id, dept_id, parent_id FROM org_units WHERE id=?", (parent_id,)).fetchone()
+            if not parent:
+                raise APIError(400, "上级部门不存在")
+            if parent["dept_id"] is None:
+                raise APIError(400, "权限组只能挂在部门节点下")
+            d = conn.execute("SELECT level FROM departments WHERE id=?", (parent["dept_id"],)).fetchone()
+            if d and d["level"] == "小组":
+                raise APIError(400, "小组为最末级，不能在小组下挂权限组")
             conn.execute("UPDATE org_units SET name=?, description=?, parent_id=? WHERE id=?",
                          (name, desc, parent_id, oid))
-            audit(conn, admin["username"], "编辑组织", "org", oid, name)
+            audit(conn, admin["username"], "编辑权限组", "org", oid, name)
             conn.commit()
             return self.send_json({"ok": True})
         if method == "DELETE" and sub:
@@ -1035,13 +1235,15 @@ class Handler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM org_units WHERE id=?", (oid,)).fetchone()
             if not row:
                 raise APIError(404, "组织不存在")
+            if row["dept_id"] is not None:
+                raise APIError(400, "部门节点由人员管理部门树同步，请在人员管理中删除")
             if conn.execute("SELECT 1 FROM org_units WHERE parent_id=?", (oid,)).fetchone():
                 raise APIError(400, "请先删除或移走下级组织")
             if conn.execute("SELECT 1 FROM admins WHERE org_id=?", (oid,)).fetchone():
-                raise APIError(400, "该组织下还有组员，请先调整归属")
+                raise APIError(400, "该组织下还有账号，请先调整归属")
             conn.execute("DELETE FROM org_permissions WHERE org_id=?", (oid,))
             conn.execute("DELETE FROM org_units WHERE id=?", (oid,))
-            audit(conn, admin["username"], "删除组织", "org", oid, row["name"])
+            audit(conn, admin["username"], "删除权限组", "org", oid, row["name"])
             conn.commit()
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
@@ -1105,6 +1307,261 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
+    def departments_api(self, conn, method, admin, sub):
+        fields = ("name", "parent_id", "code", "level", "status", "sort_order")
+        levels = ("公司", "事业部", "部门", "小组")
+        level_order = {v: i for i, v in enumerate(levels)}
+        if method == "GET" and not sub:
+            nodes = {r["id"]: dict(r) for r in conn.execute(
+                "SELECT * FROM departments ORDER BY sort_order, id")}
+            counts = {r[0]: r[1] for r in conn.execute(
+                "SELECT dept_id, COUNT(*) FROM employees GROUP BY dept_id")}
+            for did, node in nodes.items():
+                node["employee_count"] = counts.get(did, 0)
+            children = {}
+            for did, node in nodes.items():
+                children.setdefault(node["parent_id"], []).append(did)
+            def build(pid):
+                return [{**nodes[did], "children": build(did)} for did in children.get(pid, [])]
+            return self.send_json({"ok": True, "tree": build(None), "nodes": list(nodes.values()),
+                                   "levels": list(levels), "statuses": ["启用", "停用"]})
+
+        def payload():
+            body = self.read_json()
+            data = {
+                "name": self.clean(body.get("name", ""), 100),
+                "parent_id": int(body.get("parent_id") or 0) or None,
+                "code": self.clean(body.get("code", ""), 64),
+                "level": self.clean(body.get("level", ""), 32) or "部门",
+                "status": self.clean(body.get("status", ""), 32) or "启用",
+                "sort_order": int(body.get("sort_order") or 0),
+            }
+            if not data["name"]:
+                raise APIError(400, "部门名称不能为空")
+            if data["level"] not in level_order:
+                raise APIError(400, "部门层级不合法")
+            if data["status"] not in ("启用", "停用"):
+                raise APIError(400, "部门状态不合法")
+            if data["parent_id"]:
+                if data["parent_id"] == int(sub or 0):
+                    raise APIError(400, "上级部门无效")
+                parent = conn.execute("SELECT level FROM departments WHERE id=?", (data["parent_id"],)).fetchone()
+                if not parent:
+                    raise APIError(400, "上级部门不存在")
+                if parent["level"] == "小组":
+                    raise APIError(400, "小组为最末级，不能再新增下级")
+                if level_order[data["level"]] <= level_order[parent["level"]]:
+                    raise APIError(400, "下级层级必须低于上级部门")
+                cur, seen = data["parent_id"], set()
+                while cur and cur not in seen:
+                    if int(sub or 0) and cur == int(sub):
+                        raise APIError(400, "不能将部门移动到自身下级")
+                    seen.add(cur)
+                    p = conn.execute("SELECT parent_id FROM departments WHERE id=?", (cur,)).fetchone()
+                    cur = p["parent_id"] if p else None
+            elif data["level"] != "公司":
+                raise APIError(400, "顶层部门层级只能为公司")
+            if data["code"]:
+                dup = conn.execute("SELECT id FROM departments WHERE code=?", (data["code"],)).fetchone()
+                if dup and str(dup["id"]) != str(sub):
+                    raise APIError(400, "部门编码已存在")
+            return data
+
+        if method == "POST" and not sub:
+            data = payload()
+            t = now()
+            cur = conn.execute(
+                "INSERT INTO departments(%s,created_at,updated_at) VALUES(%s)" %
+                (",".join(fields), ",".join(["?"] * (len(fields) + 2))),
+                tuple(data[f] for f in fields) + (t, t))
+            sync_dept_orgs(conn)
+            audit(conn, admin["username"], "新增部门", "departments", cur.lastrowid, data["name"])
+            conn.commit()
+            return self.send_json({"ok": True, "id": cur.lastrowid})
+        if method == "PUT" and sub:
+            if not conn.execute("SELECT 1 FROM departments WHERE id=?", (int(sub),)).fetchone():
+                raise APIError(404, "部门不存在")
+            data = payload()
+            if data["level"] == "小组" and conn.execute(
+                    "SELECT 1 FROM departments WHERE parent_id=?", (int(sub),)).fetchone():
+                raise APIError(400, "该部门下已有下级部门，不能改为小组层级")
+            org = conn.execute("SELECT id FROM org_units WHERE dept_id=?", (int(sub),)).fetchone()
+            if data["level"] == "公司" and org:
+                oid = org["id"]
+                if conn.execute("SELECT 1 FROM org_units WHERE parent_id=?", (oid,)).fetchone() \
+                        or conn.execute("SELECT 1 FROM admins WHERE org_id=?", (oid,)).fetchone():
+                    raise APIError(400, "该部门在权限组织树中已有下属组或账号，不能改为公司层级")
+                conn.execute("DELETE FROM org_permissions WHERE org_id=?", (oid,))
+                conn.execute("DELETE FROM org_units WHERE id=?", (oid,))
+            conn.execute("UPDATE departments SET %s, updated_at=? WHERE id=?" %
+                         ",".join(f + "=?" for f in fields),
+                         tuple(data[f] for f in fields) + (now(), int(sub)))
+            sync_dept_orgs(conn)
+            audit(conn, admin["username"], "编辑部门", "departments", sub, data["name"])
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "DELETE" and sub:
+            did = int(sub)
+            row = conn.execute("SELECT id, name FROM departments WHERE id=?", (did,)).fetchone()
+            if not row:
+                raise APIError(404, "部门不存在")
+            if conn.execute("SELECT 1 FROM departments WHERE parent_id=?", (did,)).fetchone():
+                raise APIError(400, "请先删除或移走下级部门")
+            cnt = conn.execute("SELECT COUNT(*) FROM employees WHERE dept_id=?", (did,)).fetchone()[0]
+            if cnt:
+                raise APIError(400, "该部门下还有 %d 名人员，请先调整其所属部门" % cnt)
+            org = conn.execute("SELECT id FROM org_units WHERE dept_id=?", (did,)).fetchone()
+            if org:
+                oid = org["id"]
+                if conn.execute("SELECT 1 FROM org_units WHERE parent_id=?", (oid,)).fetchone():
+                    raise APIError(400, "该部门在权限组织树中还有下属组，请先移走或删除")
+                if conn.execute("SELECT 1 FROM admins WHERE org_id=?", (oid,)).fetchone():
+                    raise APIError(400, "该部门在权限组织树中还有账号，请先调整其归属")
+                conn.execute("DELETE FROM org_permissions WHERE org_id=?", (oid,))
+                conn.execute("DELETE FROM org_units WHERE id=?", (oid,))
+            conn.execute("DELETE FROM departments WHERE id=?", (did,))
+            audit(conn, admin["username"], "删除部门", "departments", did, row["name"])
+            conn.commit()
+            return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
+
+    def employees_api(self, conn, method, admin, sub):
+        fields = ("name", "employee_no", "org_id", "dept_id", "role_in_dept", "position", "phone",
+                  "status", "hire_date", "leave_date", "remark")
+        if method == "GET" and not sub:
+            q = self.clean(self.query().get("q", ""), 100)
+            org_id = int(self.query().get("org_id") or 0)
+            dept_id = int(self.query().get("dept_id") or 0)
+            role_in_dept = self.clean(self.query().get("role_in_dept", ""), 32)
+            status = self.clean(self.query().get("status", ""), 32)
+            try:
+                page = max(1, int(self.query().get("page", 1)))
+                page_size = min(100, max(1, int(self.query().get("page_size", 20))))
+            except ValueError:
+                page, page_size = 1, 20
+            where, args = [], []
+            if q:
+                where.append("(e.name LIKE ? OR e.employee_no LIKE ? OR e.phone LIKE ? OR e.position LIKE ? OR e.role_in_dept LIKE ?)")
+                args += ["%" + q + "%"] * 5
+            if org_id:
+                ids = {org_id}
+                changed = True
+                while changed:
+                    changed = False
+                    for oid, pid in conn.execute("SELECT id, parent_id FROM org_units").fetchall():
+                        if pid in ids and oid not in ids:
+                            ids.add(oid)
+                            changed = True
+                where.append("e.org_id IN (%s)" % ",".join(["?"] * len(ids)))
+                args += list(ids)
+            if dept_id:
+                ids = {dept_id}
+                changed = True
+                while changed:
+                    changed = False
+                    for did, pid in conn.execute("SELECT id, parent_id FROM departments").fetchall():
+                        if pid in ids and did not in ids:
+                            ids.add(did)
+                            changed = True
+                where.append("e.dept_id IN (%s)" % ",".join(["?"] * len(ids)))
+                args += list(ids)
+            if role_in_dept:
+                where.append("e.role_in_dept=?")
+                args.append(role_in_dept)
+            if status:
+                where.append("e.status=?")
+                args.append(status)
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            total = conn.execute("SELECT COUNT(*) FROM employees e" + clause, args).fetchone()[0]
+            rows = conn.execute(
+                "SELECT e.*, o.name AS org_name, d.name AS dept_name, "
+                "(SELECT a.username FROM admins a WHERE a.employee_id=e.id LIMIT 1) AS admin_username "
+                "FROM employees e LEFT JOIN org_units o ON o.id=e.org_id "
+                "LEFT JOIN departments d ON d.id=e.dept_id" + clause +
+                " ORDER BY e.status ASC, e.dept_id, e.employee_no, e.id LIMIT ? OFFSET ?",
+                args + [page_size, (page - 1) * page_size]).fetchall()
+            orgs = [dict(r) for r in conn.execute(
+                "SELECT id, name, parent_id FROM org_units ORDER BY sort_order, id")]
+            departments = [dict(r) for r in conn.execute(
+                "SELECT id, name, parent_id, code, level, status, sort_order FROM departments ORDER BY sort_order, id")]
+            return self.send_json({"ok": True, "rows": [dict(r) for r in rows],
+                                   "total": total, "page": page, "page_size": page_size,
+                                   "orgs": orgs, "departments": departments, "statuses": ["在职", "离职"]})
+
+        def payload():
+            body = self.read_json()
+            data = {f: self.clean(body.get(f, ""), 2000 if f == "remark" else 191) for f in fields}
+            if not data["name"]:
+                raise APIError(400, "姓名不能为空")
+            data["org_id"] = int(body.get("org_id") or 0) or None
+            if data["org_id"] and not conn.execute(
+                    "SELECT 1 FROM org_units WHERE id=?", (data["org_id"],)).fetchone():
+                raise APIError(400, "所属组织不存在")
+            data["dept_id"] = int(body.get("dept_id") or 0) or None
+            if data["dept_id"] and not conn.execute(
+                    "SELECT 1 FROM departments WHERE id=?", (data["dept_id"],)).fetchone():
+                raise APIError(400, "所属部门不存在")
+            data["status"] = data["status"] or "在职"
+            if data["status"] not in ("在职", "离职"):
+                raise APIError(400, "状态只能是在职或离职")
+            for d in ("hire_date", "leave_date"):
+                if data[d] and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", data[d]):
+                    raise APIError(400, "日期格式应为 YYYY-MM-DD")
+            if data["employee_no"]:
+                dup = conn.execute("SELECT id FROM employees WHERE employee_no=?", (data["employee_no"],)).fetchone()
+                if dup and str(dup["id"]) != str(sub):
+                    raise APIError(400, "工号已存在")
+            return data
+
+        if method == "POST" and not sub:
+            data = payload()
+            t = now()
+            cur = conn.execute(
+                "INSERT INTO employees(%s,created_at,updated_at) VALUES(%s)" %
+                (",".join(fields), ",".join(["?"] * (len(fields) + 2))),
+                tuple(data[f] for f in fields) + (t, t))
+            audit(conn, admin["username"], "新增人员", "employees", cur.lastrowid,
+                  data["name"] + (" · " + data["employee_no"] if data["employee_no"] else ""))
+            conn.commit()
+            return self.send_json({"ok": True, "id": cur.lastrowid})
+        if method == "PUT" and sub:
+            row = conn.execute("SELECT * FROM employees WHERE id=?", (int(sub),)).fetchone()
+            if not row:
+                raise APIError(404, "人员不存在")
+            data = payload()
+            conn.execute("UPDATE employees SET %s, updated_at=? WHERE id=?" %
+                         ",".join(f + "=?" for f in fields),
+                         tuple(data[f] for f in fields) + (now(), int(sub)))
+            audit(conn, admin["username"], "编辑人员", "employees", sub, data["name"])
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "DELETE" and sub:
+            row = conn.execute("SELECT id, name FROM employees WHERE id=?", (int(sub),)).fetchone()
+            if not row:
+                raise APIError(404, "人员不存在")
+            linked = conn.execute("SELECT username FROM admins WHERE employee_id=? LIMIT 1", (int(sub),)).fetchone()
+            if linked:
+                raise APIError(400, "该人员已关联后台账号「%s」，请先在账号管理中解除关联" % linked["username"])
+            conn.execute("DELETE FROM employees WHERE id=?", (int(sub),))
+            audit(conn, admin["username"], "删除人员", "employees", sub, row["name"])
+            conn.commit()
+            return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
+
+    def _employee_id(self, conn, body, admin_id=None):
+        if "employee_id" not in body:
+            return None
+        val = body.get("employee_id")
+        eid = int(val) if val not in (None, "") else None
+        if eid:
+            if not conn.execute("SELECT 1 FROM employees WHERE id=?", (eid,)).fetchone():
+                raise APIError(400, "关联人员不存在")
+            dup = conn.execute("SELECT username FROM admins WHERE employee_id=? AND id<>?",
+                               (eid, admin_id or 0)).fetchone()
+            if dup:
+                raise APIError(400, "该人员已关联后台账号「%s」，一人只能关联一个账号" % dup["username"])
+        return eid
+
     def admins_api(self, conn, method, admin, sub, sub2=""):
         if method == "GET" and not sub:
             out = []
@@ -1137,41 +1594,47 @@ class Handler(BaseHTTPRequestHandler):
                 org = conn.execute("SELECT id, name FROM org_units ORDER BY id LIMIT 1").fetchone()
             if not org:
                 raise APIError(400, "组织不存在")
-            direct = self.validate_perms(body.get("direct_permissions", {}), admin)
-            self.ensure_within_own(self.compute_perms(conn, org["id"], direct, role["id"]), admin)
+            try:
+                tpl = json.loads(role["permissions"] or "{}")
+            except Exception:
+                tpl = {}
+            initial = {k: "none" for k in PERM_KEYS}
+            for k, v in tpl.items():
+                if k in PERM_KEYS and v in ("view", "edit"):
+                    initial[k] = v
+            initial.update(self.validate_perms(body.get("direct_permissions", {}), admin))
+            self.ensure_within_own(initial, admin)
+            eid = self._employee_id(conn, body)
             salt, h = hash_pw(password)
             cur = conn.execute(
-                "INSERT INTO admins(username,salt,password_hash,role_id,org_id,plain_password,created_at) VALUES(?,?,?,?,?,?,?)",
-                (username, salt, h, role["id"], org["id"], encrypt_pw(password), now()))
-            for k, v in direct.items():
+                "INSERT INTO admins(username,salt,password_hash,role_id,org_id,employee_id,plain_password,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (username, salt, h, role["id"], org["id"], eid, encrypt_pw(password), now()))
+            for k, v in initial.items():
                 conn.execute("INSERT INTO admin_permissions(admin_id,menu_key,level) VALUES(?,?,?)",
                              (cur.lastrowid, k, v))
-            audit(conn, admin["username"], "新增组员", "admin", username,
+            audit(conn, admin["username"], "新增账号", "admin", username,
                   "组织：" + org["name"] + "；角色：" + role["name"])
             conn.commit()
             return self.send_json({"ok": True, "id": cur.lastrowid})
         if method == "PUT" and sub and sub2 == "permissions":
             uid = int(sub)
-            target = conn.execute("SELECT id, username, org_id, role_id FROM admins WHERE id=?", (uid,)).fetchone()
-            if not target:
-                raise APIError(404, "管理员不存在")
+            target = self.require_editable_target(conn, admin, uid)
             body = self.read_json()
-            direct = self.validate_perms(body.get("permissions", {}), admin)
-            self.ensure_within_own(self.compute_perms(conn, target["org_id"], direct, target["role_id"]), admin)
+            direct = {k: "none" for k in PERM_KEYS}
+            direct.update(self.validate_perms(body.get("permissions", {}), admin))
             if uid == admin["id"]:
                 self.ensure_self_keeps_users(conn, admin, direct_override=direct)
             conn.execute("DELETE FROM admin_permissions WHERE admin_id=?", (uid,))
             for k, v in direct.items():
                 conn.execute("INSERT INTO admin_permissions(admin_id,menu_key,level) VALUES(?,?,?)", (uid, k, v))
-            audit(conn, admin["username"], "账号单独授权", "admin", target["username"],
-                  ", ".join(f"{PERM_NAMES[k]}:{v}" for k, v in direct.items()) or "清空单独授权（全部继承组织与角色）")
+            audit(conn, admin["username"], "账号授权", "admin", target["username"],
+                  ", ".join(f"{PERM_NAMES[k]}:{v}" for k, v in direct.items() if v != "none") or "清空全部菜单权限")
             conn.commit()
             return self.send_json({"ok": True})
         if method == "PUT" and sub:
             uid = int(sub)
+            self.require_editable_target(conn, admin, uid)
             row = conn.execute("SELECT * FROM admins WHERE id=?", (uid,)).fetchone()
-            if not row:
-                raise APIError(404, "管理员不存在")
             body = self.read_json()
             changes = []
             new_org_id = row["org_id"]
@@ -1200,21 +1663,26 @@ class Handler(BaseHTTPRequestHandler):
                 new_role_id = rid
                 changes.append("角色 → " + role["name"])
             if "org_id" in body or "role_id" in body:
-                direct = self.direct_permissions(conn, uid)
-                self.ensure_within_own(self.compute_perms(conn, new_org_id, direct, new_role_id), admin)
                 if uid == admin["id"]:
-                    self.ensure_self_keeps_users(conn, admin, org_id=new_org_id, role_id=new_role_id)
+                    self.ensure_self_keeps_users(conn, admin, role_id=new_role_id)
                 conn.execute("UPDATE admins SET org_id=?, role_id=? WHERE id=?", (new_org_id, new_role_id, uid))
+            if "employee_id" in body:
+                eid = self._employee_id(conn, body, admin_id=uid)
+                conn.execute("UPDATE admins SET employee_id=? WHERE id=?", (eid, uid))
+                emp = conn.execute("SELECT name FROM employees WHERE id=?", (eid,)).fetchone() if eid else None
+                changes.append("关联人员 → " + (emp["name"] if emp else "无"))
             new_pw = str(body.get("password", ""))
             if new_pw:
                 if len(new_pw) < 6:
                     raise APIError(400, "密码至少 6 位")
+                if hmac.compare_digest(row["password_hash"], hash_pw(new_pw, row["salt"])[1]):
+                    raise APIError(400, "新密码不能与原密码相同")
                 salt, h = hash_pw(new_pw)
                 conn.execute("UPDATE admins SET salt=?, password_hash=?, plain_password=? WHERE id=?",
                              (salt, h, encrypt_pw(new_pw), uid))
                 changes.append("重置密码")
             if changes:
-                audit(conn, admin["username"], "编辑组员", "admin", row["username"], "；".join(changes))
+                audit(conn, admin["username"], "编辑账号", "admin", row["username"], "；".join(changes))
                 conn.commit()
             return self.send_json({"ok": True})
         if method == "DELETE" and sub:
@@ -1224,11 +1692,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(400, "不能删除最后一个管理员")
             if uid == admin["id"]:
                 raise APIError(400, "不能删除当前登录账号")
-            row = conn.execute(
-                "SELECT a.username, r.code FROM admins a LEFT JOIN roles r ON r.id=a.role_id WHERE a.id=?", (uid,)
-            ).fetchone()
-            if not row:
-                raise APIError(404, "管理员不存在")
+            row = self.require_editable_target(conn, admin, uid)
             if row["code"] == "super_admin":
                 cnt = conn.execute(
                     "SELECT COUNT(*) FROM admins a JOIN roles r ON r.id=a.role_id WHERE r.code='super_admin'"
@@ -1249,9 +1713,11 @@ class Handler(BaseHTTPRequestHandler):
         new = str(body.get("new_password", ""))
         row = conn.execute("SELECT * FROM admins WHERE id=?", (admin["id"],)).fetchone()
         if not hmac.compare_digest(row["password_hash"], hash_pw(old, row["salt"])[1]):
-            raise APIError(400, "原密码不正确")
+            raise APIError(400, "原密码不正确，如忘记请联系管理员重置")
         if len(new) < 6:
             raise APIError(400, "新密码至少 6 位")
+        if hmac.compare_digest(row["password_hash"], hash_pw(new, row["salt"])[1]):
+            raise APIError(400, "新密码不能与原密码相同")
         salt, h = hash_pw(new)
         conn.execute("UPDATE admins SET salt=?, password_hash=?, plain_password=? WHERE id=?",
                      (salt, h, encrypt_pw(new), admin["id"]))
@@ -1261,36 +1727,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def dashboard(self, conn):
         d = {}
-        d["devices"] = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
-        d["dual_slot"] = conn.execute("SELECT COUNT(*) FROM devices WHERE TRIM(slot2_number)<>''").fetchone()[0]
-        d["slot1_accounts"] = conn.execute("SELECT COUNT(*) FROM devices WHERE TRIM(slot1_number)<>'' OR TRIM(slot1_douyin_uid)<>''").fetchone()[0]
-        d["slot2_accounts"] = conn.execute("SELECT COUNT(*) FROM devices WHERE TRIM(slot2_number)<>'' OR TRIM(slot2_douyin_uid)<>''").fetchone()[0]
-        d["sims"] = conn.execute("SELECT COUNT(*) FROM sims").fetchone()[0]
-        d["wechats"] = conn.execute("SELECT COUNT(*) FROM wechats").fetchone()[0]
-        d["notes"] = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-        d["cancelled"] = conn.execute("SELECT COUNT(*) FROM cancelled").fetchone()[0]
+        d["devices"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL").fetchone()[0]
+        d["dual_slot"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL AND TRIM(slot2_number)<>''").fetchone()[0]
+        d["slot1_accounts"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL AND (TRIM(slot1_number)<>'' OR TRIM(slot1_douyin_uid)<>'')").fetchone()[0]
+        d["slot2_accounts"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL AND (TRIM(slot2_number)<>'' OR TRIM(slot2_douyin_uid)<>'')").fetchone()[0]
+        d["sims"] = conn.execute("SELECT COUNT(*) FROM sims WHERE deleted_at IS NULL").fetchone()[0]
+        d["wechats"] = conn.execute("SELECT COUNT(*) FROM wechats WHERE deleted_at IS NULL").fetchone()[0]
+        d["notes"] = conn.execute("SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL").fetchone()[0]
+        d["cancelled"] = conn.execute("SELECT COUNT(*) FROM cancelled WHERE deleted_at IS NULL").fetchone()[0]
         d["device_status"] = [dict(r) for r in conn.execute(
             """SELECT status, SUM(cnt) AS cnt FROM (
-                 SELECT slot1_status AS status, COUNT(*) AS cnt FROM devices WHERE TRIM(slot1_status)<>'' GROUP BY slot1_status
-                 UNION ALL SELECT slot2_status, COUNT(*) FROM devices WHERE TRIM(slot2_status)<>'' GROUP BY slot2_status
+                 SELECT slot1_status AS status, COUNT(*) AS cnt FROM devices WHERE deleted_at IS NULL AND TRIM(slot1_status)<>'' GROUP BY slot1_status
+                 UNION ALL SELECT slot2_status, COUNT(*) FROM devices WHERE deleted_at IS NULL AND TRIM(slot2_status)<>'' GROUP BY slot2_status
                ) t GROUP BY status ORDER BY cnt DESC""")]
         d["sim_usage"] = [dict(r) for r in conn.execute(
-            "SELECT usage_status AS name, COUNT(*) AS cnt FROM sims GROUP BY usage_status ORDER BY cnt DESC")]
+            "SELECT usage_status AS name, COUNT(*) AS cnt FROM sims WHERE deleted_at IS NULL GROUP BY usage_status ORDER BY cnt DESC")]
         d["sim_douyin"] = [dict(r) for r in conn.execute(
-            "SELECT douyin_status AS name, COUNT(*) AS cnt FROM sims GROUP BY douyin_status ORDER BY cnt DESC")]
+            "SELECT douyin_status AS name, COUNT(*) AS cnt FROM sims WHERE deleted_at IS NULL GROUP BY douyin_status ORDER BY cnt DESC")]
         d["operator_dist"] = [dict(r) for r in conn.execute(
             """SELECT carrier AS name, SUM(cnt) AS cnt FROM (
-                 SELECT slot1_carrier AS carrier, COUNT(*) AS cnt FROM devices WHERE TRIM(slot1_carrier)<>'' GROUP BY slot1_carrier
-                 UNION ALL SELECT slot2_carrier, COUNT(*) FROM devices WHERE TRIM(slot2_carrier)<>'' GROUP BY slot2_carrier
+                 SELECT slot1_carrier AS carrier, COUNT(*) AS cnt FROM devices WHERE deleted_at IS NULL AND TRIM(slot1_carrier)<>'' GROUP BY slot1_carrier
+                 UNION ALL SELECT slot2_carrier, COUNT(*) FROM devices WHERE deleted_at IS NULL AND TRIM(slot2_carrier)<>'' GROUP BY slot2_carrier
                ) t GROUP BY carrier ORDER BY cnt DESC""")]
         d["top_operators"] = [dict(r) for r in conn.execute(
             """SELECT operator AS name, COUNT(*) AS cnt FROM devices
-               WHERE TRIM(operator)<>'' AND operator NOT IN ('刷机','养号','注销中','禁言','后勤')
+               WHERE deleted_at IS NULL AND TRIM(operator)<>'' AND operator NOT IN ('刷机','养号','注销中','禁言','后勤')
                GROUP BY operator ORDER BY cnt DESC LIMIT 10""")]
         d["recent_logs"] = [dict(r) for r in conn.execute(
             "SELECT * FROM audit_logs ORDER BY id DESC LIMIT 8")]
         d["recent_notes"] = [dict(r) for r in conn.execute(
-            "SELECT id, note_date, content FROM notes ORDER BY note_date DESC, id DESC LIMIT 5")]
+            "SELECT id, note_date, content FROM notes WHERE deleted_at IS NULL ORDER BY note_date DESC, id DESC LIMIT 5")]
         return d
 
     # ---------- generic entity CRUD ----------
@@ -1315,7 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
         table, order_col, fields, search_cols, label = self.CONFIG[root]
 
         if method == "GET" and not sub:
-            where, params = [], []
+            where, params = ["deleted_at IS NULL"], []
             kw = self.clean(q.get("q", ""), 100)
             if kw:
                 where.append("(" + " OR ".join(f"{c} LIKE ?" for c in search_cols) + ")")
@@ -1339,7 +1805,7 @@ class Handler(BaseHTTPRequestHandler):
                 where.append("TRIM(slot1_number)<>'' AND TRIM(slot2_number)=''")
             elif root == "devices" and slot == "empty":
                 where.append("TRIM(slot1_number)='' AND TRIM(slot2_number)=''")
-            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            clause = " WHERE " + " AND ".join(where)
             total = conn.execute(f"SELECT COUNT(*) FROM {table}{clause}", params).fetchone()[0]
             size = max(1, min(int(q.get("size", 20)), 200))
             page = max(1, int(q.get("page", 1)))
@@ -1375,7 +1841,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "PUT" and sub:
             rid = int(sub)
-            old = conn.execute(f"SELECT * FROM {table} WHERE id=?", (rid,)).fetchone()
+            old = conn.execute(f"SELECT * FROM {table} WHERE id=? AND deleted_at IS NULL", (rid,)).fetchone()
             if not old:
                 raise APIError(404, "记录不存在")
             body = self.read_json()
@@ -1392,19 +1858,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "DELETE" and sub:
             rid = int(sub)
-            row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (rid,)).fetchone()
+            row = conn.execute(f"SELECT * FROM {table} WHERE id=? AND deleted_at IS NULL", (rid,)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
-            conn.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
-            audit(conn, admin["username"], "删除", label, rid, f"{order_col}={row[order_col]}")
-            conn.commit()
+            self.soft_delete(conn, admin, table, rid, label, f"{order_col}={row[order_col]}")
             return self.send_json({"ok": True})
 
         raise APIError(405, "方法不允许")
 
     def quick_status(self, conn, admin, root, table, label, rid):
         body = self.read_json()
-        row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (rid,)).fetchone()
+        row = conn.execute(f"SELECT * FROM {table} WHERE id=? AND deleted_at IS NULL", (rid,)).fetchone()
         if not row:
             raise APIError(404, "记录不存在")
         if root == "devices":
@@ -1442,7 +1906,7 @@ class Handler(BaseHTTPRequestHandler):
             if field not in ("usage_status", "douyin_status"):
                 raise APIError(400, "状态字段错误")
         marks = ",".join("?" * len(ids))
-        conn.execute(f"UPDATE {table} SET {field}=?, updated_at=? WHERE id IN ({marks})",
+        conn.execute(f"UPDATE {table} SET {field}=?, updated_at=? WHERE id IN ({marks}) AND deleted_at IS NULL",
                      [value, now()] + ids)
         audit(conn, admin["username"], "批量修改状态", label, f"{len(ids)}条", f"{field} → {value or '空'}")
         conn.commit()
@@ -1452,10 +1916,11 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET":
             kw = self.clean(q.get("q", ""), 100)
             if kw:
-                rows = conn.execute("SELECT * FROM cancelled WHERE phone LIKE ? OR remark LIKE ? ORDER BY id DESC",
-                                    ("%" + kw + "%", "%" + kw + "%")).fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM cancelled WHERE deleted_at IS NULL AND (phone LIKE ? OR remark LIKE ?) ORDER BY id DESC",
+                    ("%" + kw + "%", "%" + kw + "%")).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM cancelled ORDER BY id DESC").fetchall()
+                rows = conn.execute("SELECT * FROM cancelled WHERE deleted_at IS NULL ORDER BY id DESC").fetchall()
             return self.send_json({"ok": True, "rows": [dict(r) for r in rows], "total": len(rows)})
         if method == "POST":
             body = self.read_json()
@@ -1469,7 +1934,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             return self.send_json({"ok": True, "id": cur.lastrowid})
         if method == "PUT" and sub:
-            row = conn.execute("SELECT * FROM cancelled WHERE id=?", (int(sub),)).fetchone()
+            row = conn.execute("SELECT * FROM cancelled WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
             body = self.read_json()
@@ -1483,12 +1948,10 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             return self.send_json({"ok": True})
         if method == "DELETE" and sub:
-            row = conn.execute("SELECT * FROM cancelled WHERE id=?", (int(sub),)).fetchone()
+            row = conn.execute("SELECT * FROM cancelled WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
-            conn.execute("DELETE FROM cancelled WHERE id=?", (int(sub),))
-            audit(conn, admin["username"], "删除注销卡", "注销卡", sub, row["phone"])
-            conn.commit()
+            self.soft_delete(conn, admin, "cancelled", int(sub), "注销卡", row["phone"])
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
@@ -1550,7 +2013,8 @@ class Handler(BaseHTTPRequestHandler):
         if ext not in IMAGE_EXTS:
             raise APIError(400, "不支持的文件类型")
         owned = False
-        sql = "SELECT files FROM reports" if admin["is_super"] else "SELECT files FROM reports WHERE username=?"
+        sql = "SELECT files FROM reports WHERE deleted_at IS NULL" if admin["is_super"] \
+            else "SELECT files FROM reports WHERE deleted_at IS NULL AND username=?"
         params = () if admin["is_super"] else (admin["username"],)
         for r in conn.execute(sql, params).fetchall():
             try:
@@ -1587,7 +2051,8 @@ class Handler(BaseHTTPRequestHandler):
     def reports_api(self, conn, method, admin, sub):
         if method == "GET":
             rows = [dict(r) for r in conn.execute(
-                "SELECT * FROM reports WHERE username=? ORDER BY id DESC", (admin["username"],)).fetchall()]
+                "SELECT * FROM reports WHERE deleted_at IS NULL AND username=? ORDER BY id DESC",
+                (admin["username"],)).fetchall()]
             for r in rows:
                 try:
                     r["files"] = json.loads(r["files"] or "[]")
@@ -1606,10 +2071,14 @@ class Handler(BaseHTTPRequestHandler):
                 (remark, json.dumps(files, ensure_ascii=False), admin["username"], t, t))
             audit(conn, admin["username"], "新增", "客资上报", cur.lastrowid,
                   f"{len(files)}张图片" + (" · " + remark if remark else ""))
+            notify_super_admins(
+                conn, ntype="report_submitted",
+                title=f"{admin['username']} 提交了客资上报",
+                content=remark[:120] or f"{len(files)} 张凭证图片", report_id=cur.lastrowid)
             conn.commit()
             return self.send_json({"ok": True, "id": cur.lastrowid})
         if method == "PUT" and sub:
-            row = conn.execute("SELECT * FROM reports WHERE id=?", (int(sub),)).fetchone()
+            row = conn.execute("SELECT * FROM reports WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
             if row["username"] != admin["username"]:
@@ -1627,7 +2096,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             return self.send_json({"ok": True})
         if method == "DELETE" and sub:
-            row = conn.execute("SELECT * FROM reports WHERE id=?", (int(sub),)).fetchone()
+            row = conn.execute("SELECT * FROM reports WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
             if row["username"] != admin["username"]:
@@ -1636,25 +2105,20 @@ class Handler(BaseHTTPRequestHandler):
                 files = json.loads(row["files"] or "[]")
             except Exception:
                 files = []
-            conn.execute("DELETE FROM reports WHERE id=?", (int(sub),))
-            audit(conn, admin["username"], "删除", "客资上报", sub, row["remark"] or f"{len(files)}张图片")
-            conn.commit()
-            for f in files:
-                try:
-                    (UPLOAD_DIR / self._safe_upload_name(f)).unlink(missing_ok=True)
-                except Exception:
-                    pass
+            self.soft_delete(conn, admin, "reports", int(sub), "客资上报",
+                             row["remark"] or f"{len(files)}张图片")
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
-    def review_api(self, conn, method, admin, sub, q):
+    def review_api(self, conn, method, admin, sub, sub2, q):
         if method == "GET" and not sub:
             status = self.clean(q.get("status", ""), 20)
             if status in ("pending", "approved", "rejected"):
                 rows = conn.execute(
-                    "SELECT * FROM reports WHERE review_status=? ORDER BY id DESC", (status,)).fetchall()
+                    "SELECT * FROM reports WHERE deleted_at IS NULL AND review_status=? ORDER BY id DESC",
+                    (status,)).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM reports ORDER BY id DESC").fetchall()
+                rows = conn.execute("SELECT * FROM reports WHERE deleted_at IS NULL ORDER BY id DESC").fetchall()
             out = []
             for row in rows:
                 r = dict(row)
@@ -1664,8 +2128,8 @@ class Handler(BaseHTTPRequestHandler):
                     r["files"] = []
                 out.append(r)
             return self.send_json({"ok": True, "rows": out, "total": len(out)})
-        if method == "POST" and sub:
-            row = conn.execute("SELECT * FROM reports WHERE id=?", (int(sub),)).fetchone()
+        if method == "POST" and sub and sub2 != "assign":
+            row = conn.execute("SELECT * FROM reports WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
             body = self.read_json()
@@ -1679,6 +2143,23 @@ class Handler(BaseHTTPRequestHandler):
                 (status, note, admin["username"], now(), int(sub)))
             audit(conn, admin["username"], "审核客资", "客资列表", sub,
                   f"{label}" + (" · " + note if note else ""))
+            notify(conn, row["username"], "review_" + status,
+                   "客资上报已" + label,
+                   ("审核意见：" + note if note else "审核人：" + admin["username"]),
+                   int(sub))
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "POST" and sub and sub2 == "assign":
+            row = conn.execute("SELECT * FROM reports WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
+            if not row:
+                raise APIError(404, "记录不存在")
+            body = self.read_json()
+            assigned_to = self.clean(body.get("assigned_to", ""), 191)
+            conn.execute(
+                "UPDATE reports SET assigned_to=?, assigned_by=?, assigned_at=?, updated_at=? WHERE id=?",
+                (assigned_to, admin["username"] if assigned_to else "", now() if assigned_to else "", now(), int(sub)))
+            audit(conn, admin["username"], "分派客资", "客资列表", sub,
+                  "分派给 " + assigned_to if assigned_to else "取消分派")
             conn.commit()
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
@@ -1688,7 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def leads_api(self, conn, method, admin, sub, q):
         if method == "GET" and not sub:
-            where, params = [], []
+            where, params = ["deleted_at IS NULL"], []
             kw = self.clean(q.get("q", ""), 100)
             if kw:
                 where.append("(contact LIKE ? OR uid LIKE ? OR situation LIKE ? OR interceptor LIKE ? OR dock_person LIKE ? OR remark LIKE ?)")
@@ -1702,7 +2183,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         where.append(field + "=?")
                         params.append(val)
-            cond = (" WHERE " + " AND ".join(where)) if where else ""
+            cond = " WHERE " + " AND ".join(where)
             total = conn.execute("SELECT COUNT(*) FROM leads" + cond, params).fetchone()[0]
             page = max(1, int(q.get("page", 1) or 1))
             size = min(200, max(1, int(q.get("size", 20) or 20)))
@@ -1712,9 +2193,9 @@ class Handler(BaseHTTPRequestHandler):
             opts = {}
             for field in ("source", "interceptor", "dock_person", "status", "gender"):
                 opts[field] = [r[0] for r in conn.execute(
-                    f"SELECT DISTINCT {field} FROM leads WHERE TRIM({field})<>'' ORDER BY {field}").fetchall()]
+                    f"SELECT DISTINCT {field} FROM leads WHERE deleted_at IS NULL AND TRIM({field})<>'' ORDER BY {field}").fetchall()]
             months = [r[0] for r in conn.execute(
-                "SELECT DISTINCT SUBSTR(lead_date,1,7) FROM leads WHERE LENGTH(lead_date)>=7 ORDER BY 1 DESC").fetchall()]
+                "SELECT DISTINCT SUBSTR(lead_date,1,7) FROM leads WHERE deleted_at IS NULL AND LENGTH(lead_date)>=7 ORDER BY 1 DESC").fetchall()]
             return self.send_json({"ok": True, "rows": rows, "total": total, "options": opts, "months": months})
         if method == "POST" and not sub:
             body = self.read_json()
@@ -1730,7 +2211,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             return self.send_json({"ok": True, "id": cur.lastrowid})
         if method == "PUT" and sub:
-            row = conn.execute("SELECT * FROM leads WHERE id=?", (int(sub),)).fetchone()
+            row = conn.execute("SELECT * FROM leads WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
             body = self.read_json()
@@ -1743,12 +2224,10 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             return self.send_json({"ok": True})
         if method == "DELETE" and sub:
-            row = conn.execute("SELECT * FROM leads WHERE id=?", (int(sub),)).fetchone()
+            row = conn.execute("SELECT * FROM leads WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
                 raise APIError(404, "记录不存在")
-            conn.execute("DELETE FROM leads WHERE id=?", (int(sub),))
-            audit(conn, admin["username"], "删除客资", "客资信息", sub, row["contact"] or row["uid"])
-            conn.commit()
+            self.soft_delete(conn, admin, "leads", int(sub), "客资信息", row["contact"] or row["uid"])
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
@@ -1761,14 +2240,139 @@ class Handler(BaseHTTPRequestHandler):
             field, kw = "contact", contact
         else:
             raise APIError(400, "请输入 uid 或联系方式")
-        rows = [dict(r) for r in conn.execute(
-            "SELECT lead_date, contact, source, uid, interceptor, gender, ip_region, situation, "
-            "dock_person, status, remark FROM leads WHERE %s=? ORDER BY lead_date DESC, id DESC LIMIT 50" % field,
-            (kw,)).fetchall()]
+        rows = conn.execute(
+            "SELECT 1 FROM leads WHERE deleted_at IS NULL AND %s=? LIMIT 50" % field,
+            (kw,)).fetchall()
         audit(conn, admin["username"], "查询客资", "客资查询", "", f"{field}: {kw} → {len(rows)}条")
         conn.commit()
         return self.send_json({"ok": True, "field": field, "keyword": kw,
-                               "exists": bool(rows), "count": len(rows), "rows": rows})
+                               "exists": bool(rows), "count": len(rows)})
+
+    # ---------- 铃铛消息通知 ----------
+    def notifications_api(self, conn, method, admin, sub):
+        user = admin["username"]
+        if method == "GET" and not sub:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id, ntype, title, content, report_id, is_read, created_at FROM notifications "
+                "WHERE recipient=? ORDER BY id DESC LIMIT 50", (user,)).fetchall()]
+            unread = conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE recipient=? AND is_read=0", (user,)).fetchone()[0]
+            return self.send_json({"ok": True, "rows": rows, "unread": unread})
+        if method == "POST" and sub == "read":
+            body = self.read_json()
+            nid = int(body.get("id") or 0)
+            if not nid:
+                raise APIError(400, "参数不合法")
+            conn.execute("UPDATE notifications SET is_read=1 WHERE id=? AND recipient=?", (nid, user))
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "POST" and sub == "read-all":
+            conn.execute("UPDATE notifications SET is_read=1 WHERE recipient=?", (user,))
+            conn.commit()
+            return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
+
+    # ---------- 回收站（仅超管） ----------
+    def trash_api(self, conn, method, admin, sub, sub2, q):
+        if not admin["is_super"]:
+            raise APIError(403, "仅超级管理员可使用回收站")
+        if method == "GET" and not sub:
+            table = self.clean(q.get("table", ""), 32)
+            if table and table not in TRASH_TABLES:
+                raise APIError(400, "不支持的台账类型")
+            kw = self.clean(q.get("q", ""), 100)
+            counts = {t: conn.execute("SELECT COUNT(*) FROM %s WHERE deleted_at IS NOT NULL" % t).fetchone()[0]
+                      for t in TRASH_TABLES}
+            items = []
+            for t, (label, title_col) in TRASH_TABLES.items():
+                if table and t != table:
+                    continue
+                where = ["deleted_at IS NOT NULL"]
+                params = []
+                if kw:
+                    where.append("(%s LIKE ? OR CAST(id AS CHAR) LIKE ? OR deleted_by LIKE ?)" % title_col)
+                    params += ["%" + kw + "%"] * 3
+                rows = conn.execute(
+                    "SELECT * FROM %s WHERE %s ORDER BY deleted_at DESC, id DESC LIMIT 1000" %
+                    (t, " AND ".join(where)), params).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    title = str(d.get(title_col) or "").strip()
+                    if t == "reports":
+                        try:
+                            n = len(json.loads(d.get("files") or "[]"))
+                        except Exception:
+                            n = 0
+                        title = title or ("%d 张凭证图片" % n)
+                        extra = "上报人：" + (d.get("username") or "")
+                    elif t == "leads":
+                        extra = " · ".join(str(x) for x in (d.get("uid"), d.get("contact"), d.get("lead_date")) if x)
+                    elif t == "devices":
+                        extra = " · ".join(str(x) for x in (d.get("operator"), d.get("slot1_number"), d.get("slot2_number")) if x)
+                    elif t == "sims":
+                        extra = " · ".join(str(x) for x in (d.get("name"), d.get("phone"), d.get("carrier")) if x)
+                    elif t == "wechats":
+                        extra = " · ".join(str(x) for x in (d.get("operator"), d.get("nickname"), d.get("wechat_id")) if x)
+                    elif t == "notes":
+                        extra = str(d.get("content") or "")[:80]
+                    else:
+                        extra = str(d.get("remark") or "")[:80]
+                    items.append({"table": t, "table_label": label, "id": d["id"],
+                                  "title": title or ("#%s" % d["id"]), "extra": extra,
+                                  "deleted_at": d.get("deleted_at") or "",
+                                  "deleted_by": d.get("deleted_by") or "",
+                                  "created_at": d.get("created_at") or ""})
+            items.sort(key=lambda x: (x["deleted_at"], x["id"]), reverse=True)
+            total = len(items)
+            page = max(1, int(q.get("page", 1) or 1))
+            size = min(200, max(1, int(q.get("size", 20) or 20)))
+            return self.send_json({"ok": True, "rows": items[(page - 1) * size:page * size],
+                                   "total": total, "page": page, "size": size,
+                                   "counts": counts, "tables": {k: v[0] for k, v in TRASH_TABLES.items()}})
+        if method == "POST" and sub == "restore":
+            body = self.read_json()
+            table = self.clean(body.get("table", ""), 32)
+            rid = int(body.get("id") or 0)
+            if table not in TRASH_TABLES or not rid:
+                raise APIError(400, "参数不合法")
+            cur = conn.execute(
+                "UPDATE %s SET deleted_at=NULL, deleted_by='' WHERE id=? AND deleted_at IS NOT NULL" % table,
+                (rid,))
+            if not cur.rowcount:
+                raise APIError(404, "回收站中不存在该记录")
+            audit(conn, admin["username"], "恢复", TRASH_TABLES[table][0], rid, "")
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "DELETE" and sub and sub2:
+            table = sub
+            if table not in TRASH_TABLES or not str(sub2).isdigit():
+                raise APIError(400, "参数不合法")
+            rid = int(sub2)
+            row = conn.execute("SELECT * FROM %s WHERE id=? AND deleted_at IS NOT NULL" % table, (rid,)).fetchone()
+            if not row:
+                raise APIError(404, "回收站中不存在该记录")
+            files = []
+            if table == "reports":
+                try:
+                    files = json.loads(row["files"] or "[]")
+                except Exception:
+                    files = []
+            conn.execute("DELETE FROM %s WHERE id=? AND deleted_at IS NOT NULL" % table, (rid,))
+            audit(conn, admin["username"], "彻底删除", TRASH_TABLES[table][0], rid, "")
+            conn.commit()
+            if table == "reports":
+                for f in files:
+                    name = self._safe_upload_name(f)
+                    ref = conn.execute(
+                        "SELECT 1 FROM reports WHERE deleted_at IS NULL AND files LIKE ? LIMIT 1",
+                        ("%" + name + "%",)).fetchone()
+                    if not ref:
+                        try:
+                            (UPLOAD_DIR / name).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+            return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
 
     # ---------- Excel export ----------
     def export_xlsx(self, conn, admin):
@@ -1805,20 +2409,20 @@ class Handler(BaseHTTPRequestHandler):
             ws.freeze_panes = ws.cell(4, start_col)
             return ws
 
-        devs = conn.execute("SELECT * FROM devices ORDER BY id").fetchall()
+        devs = conn.execute("SELECT * FROM devices WHERE deleted_at IS NULL ORDER BY id").fetchall()
         make_sheet("账号清单 ", "网络部设备信息登记 Network Department Equipment Information Registration",
                    ["设备编号", "运营人", "卡槽1", "运营商", "抖音uid", "绑定号码", "账号状态",
                     "卡槽2", "运营商", "抖音uid", "绑定号码", "账号状态"],
                    [[d[f] for f in DEVICE_FIELDS] for d in devs], 4, True)
-        sims = conn.execute("SELECT * FROM sims ORDER BY id").fetchall()
+        sims = conn.execute("SELECT * FROM sims WHERE deleted_at IS NULL ORDER BY id").fetchall()
         make_sheet("手机卡", "手机卡信息登记 Mobile SIM card information registration",
                    ["编号", "姓名", "手机号码", "主副卡", "使用情况", "抖音状态", "绑定APP", "备注", "运营商"],
                    [[s[f] for f in SIM_FIELDS] for s in sims], 6, True)
-        wxs = conn.execute("SELECT * FROM wechats ORDER BY id").fetchall()
+        wxs = conn.execute("SELECT * FROM wechats WHERE deleted_at IS NULL ORDER BY id").fetchall()
         make_sheet("微信号", "网络部微信登记 Network Department WeChat Sign-up",
                    ["运营人", "微信名称", "微信号", "密码", "绑定号码", "实名"],
                    [[w[f] for f in WECHAT_FIELDS] for w in wxs], 6, True)
-        notes = conn.execute("SELECT * FROM notes ORDER BY id").fetchall()
+        notes = conn.execute("SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY id").fetchall()
         ws = wb.create_sheet("备注")
         for r, n in enumerate(notes, 2):
             ws.cell(r, 2, n["note_date"])
@@ -1827,7 +2431,7 @@ class Handler(BaseHTTPRequestHandler):
         ws = wb.create_sheet("注销卡")
         ws.cell(1, 3, "注销号码")
         ws.cell(1, 4, "备注")
-        for r, c in enumerate(conn.execute("SELECT phone, remark FROM cancelled ORDER BY id").fetchall(), 2):
+        for r, c in enumerate(conn.execute("SELECT phone, remark FROM cancelled WHERE deleted_at IS NULL ORDER BY id").fetchall(), 2):
             ws.cell(r, 3, c["phone"])
             ws.cell(r, 4, c["remark"])
         ws = wb.create_sheet("客资上报")
@@ -1838,9 +2442,10 @@ class Handler(BaseHTTPRequestHandler):
         ws.cell(1, 7, "审核状态")
         ws.cell(1, 8, "审核意见")
         ws.cell(1, 9, "审核人")
+        ws.cell(1, 10, "分派给")
         status_label = {"pending": "待审核", "approved": "已通过", "rejected": "已驳回"}
-        sql = "SELECT * FROM reports ORDER BY id" if admin["is_super"] else \
-              "SELECT * FROM reports WHERE username=? ORDER BY id"
+        sql = "SELECT * FROM reports WHERE deleted_at IS NULL ORDER BY id" if admin["is_super"] else \
+              "SELECT * FROM reports WHERE deleted_at IS NULL AND username=? ORDER BY id"
         params = () if admin["is_super"] else (admin["username"],)
         for r, p in enumerate(conn.execute(sql, params).fetchall(), 2):
             ws.cell(r, 3, p["username"])
@@ -1850,6 +2455,7 @@ class Handler(BaseHTTPRequestHandler):
             ws.cell(r, 7, status_label.get(p["review_status"], p["review_status"]))
             ws.cell(r, 8, p["review_note"])
             ws.cell(r, 9, p["reviewed_by"])
+            ws.cell(r, 10, p["assigned_to"])
         if admin["is_super"]:
             ws = wb.create_sheet("客资信息")
             heads = ["日期", "联系方式", "客户来源", "uid", "截流人", "性别", "ip(地区)",
@@ -1858,7 +2464,7 @@ class Handler(BaseHTTPRequestHandler):
                 ws.cell(1, i, h)
             lead_cols = ("lead_date", "contact", "source", "uid", "interceptor", "gender",
                          "ip_region", "situation", "dock_person", "status", "remark", "created_by", "created_at")
-            for r, ld in enumerate(conn.execute("SELECT * FROM leads ORDER BY lead_date DESC, id DESC").fetchall(), 2):
+            for r, ld in enumerate(conn.execute("SELECT * FROM leads WHERE deleted_at IS NULL ORDER BY lead_date DESC, id DESC").fetchall(), 2):
                 for i, c in enumerate(lead_cols, 3):
                     ws.cell(r, i, ld[c])
         ws = wb.create_sheet("下拉菜单")
