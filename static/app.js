@@ -6,13 +6,14 @@ const VIEW_TITLES = {
   sims: ['手机卡', 'SIM 卡与使用状态'], wechats: ['微信号', '微信账号登记'],
   notes: ['备注日志', '设备与卡务动态'], cancelled: ['注销卡', '已注销号码'],
   reports: ['客资上报', '单据截图与凭证上传'], review: ['客资列表', '全部客资上报审核'],
+  leads: ['客资信息', '现存客资台账'], lookup: ['客资查询', '按 uid 或联系方式核查客资'],
   options: ['选项字典', '下拉选项与状态词典'], logs: ['操作日志', '管理员变更记录'],
   users: ['组员管理', '唯一组织与组员权限'], settings: ['系统设置', '密码与数据维护'],
 };
 const PERM_NAMES = {
   dashboard: '仪表盘', devices: '设备账号', sims: '手机卡', wechats: '微信号',
   notes: '备注日志', cancelled: '注销卡', options: '选项字典',
-  reports: '客资上报', review: '客资列表',
+  reports: '客资上报', review: '客资列表', leads: '客资信息', lookup: '客资查询',
   logs: '操作日志', settings: '系统设置', users: '组员管理',
 };
 const state = { user: null, options: {}, view: 'dashboard', tableState: {}, revealed: new Set() };
@@ -94,6 +95,18 @@ function openReportDetail(row) {
     <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button></div>`, 'wide');
   $$('#modal-root [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
 }
+function leadDetailModal(row) {
+  const item = (label, val, long) => `<div class="detail-item" style="${long ? 'grid-column:1/-1' : ''}"><span>${label}</span><div style="white-space:pre-wrap;line-height:1.7">${esc(val || '—')}</div></div>`;
+  modal(`<div class="modal-head"><h3>客资详情</h3><button class="icon-btn" data-close>×</button></div>
+    <div class="modal-body"><div class="detail-grid">
+      ${item('日期', row.lead_date)}${item('联系方式', row.contact)}${item('客户来源', row.source)}
+      ${item('uid', row.uid)}${item('截流人', row.interceptor)}${item('性别', row.gender)}
+      ${item('ip（地区）', row.ip_region)}${item('对接人', row.dock_person)}${item('状态', row.status)}
+      ${item('客户情况', row.situation, true)}${item('备注', row.remark, true)}
+      ${item('录入人 / 时间', (row.created_by || '—') + ' · ' + (row.created_at || '—'), true)}
+    </div></div>
+    <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button></div>`, 'wide');
+}
 function barColor(label) {
   if (/^正常$|^使用中$/.test(label)) return '#16a34a';
   if (/封禁|禁言三年/.test(label)) return '#dc2626';
@@ -169,7 +182,7 @@ async function enterApp() {
   $('#role-tag').textContent = boot.user.role_name || '未分配角色';
   $('#role-tag').classList.toggle('readonly', !canAnyEdit());
   $$('.nav-item').forEach(a => a.classList.toggle('hidden',
-    !can(a.dataset.view) || (a.dataset.view === 'review' && !state.user.is_super)));
+    !can(a.dataset.view) || ((a.dataset.view === 'review' || a.dataset.view === 'leads') && !state.user.is_super)));
   $$('.nav-group').forEach(g => {
     let next = g.nextElementSibling, visible = false;
     while (next && !next.classList.contains('nav-group')) {
@@ -230,7 +243,7 @@ function renderView(name) {
   const fn = {
     dashboard: renderDashboard, devices: renderDevices, sims: renderSims,
     wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
-    reports: renderReports, review: renderReview,
+    reports: renderReports, review: renderReview, leads: renderLeads, lookup: renderLookup,
     options: renderOptions, logs: renderLogs, users: renderUsers, settings: renderSettings,
   }[name];
   fn(root);
@@ -995,6 +1008,133 @@ function renderReview(root) {
   }
 }
 
+/* ---------------- leads: 客资信息（管理者台账） ---------------- */
+function renderLeads(root) {
+  const ts = tstate('leads');
+  root.innerHTML = `<div class="card">
+    <div class="toolbar">
+      <input class="search" data-search placeholder="搜索联系方式 / uid / 客户情况 / 截流人 / 对接人…">
+      ${selectHtml('month', '月份', [], ts.filters.month)}
+      ${selectHtml('source', '客户来源', [], ts.filters.source)}
+      ${selectHtml('interceptor', '截流人', [], ts.filters.interceptor)}
+      ${selectHtml('dock_person', '对接人', [], ts.filters.dock_person)}
+      ${selectHtml('status', '状态', [], ts.filters.status)}
+      <div class="spacer"></div><button class="btn btn-primary btn-sm" id="add-lead">+ 新增客资</button>
+    </div>
+    <div class="table-scroll" id="lead-table"></div><div id="pager" class="pager"></div>
+  </div>`;
+  const filterMap = { month: 'month', source: 'source', interceptor: 'interceptor',
+                      dock_person: 'dock_person', status: 'status' };
+  bindToolbar(root, ts, loadLeads, filterMap);
+  $('#add-lead').onclick = () => leadForm(null);
+  initFilters();
+  loadLeads();
+
+  async function initFilters() {
+    const d = await api('leads?size=1').catch(() => null);
+    if (!d) return;
+    const fill = (key, list) => {
+      const sel = root.querySelector(`[data-filter="${key}"]`);
+      if (!sel) return;
+      const cur = ts.filters[key] || '';
+      sel.innerHTML = `<option value="">全部${key === 'month' ? '月份' : ''}</option>` +
+        list.map(v => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(v)}</option>`).join('');
+    };
+    fill('month', d.months || []);
+    fill('source', d.options?.source || []);
+    fill('interceptor', d.options?.interceptor || []);
+    fill('dock_person', d.options?.dock_person || []);
+    fill('status', d.options?.status || []);
+  }
+
+  async function loadLeads() {
+    const res = await api('leads?' + buildQuery(ts, filterMap));
+    $('#lead-table').innerHTML = `<table><thead><tr>
+      <th style="width:100px">日期</th><th style="width:140px">联系方式</th><th style="width:80px">来源</th>
+      <th style="width:110px">uid</th><th style="width:80px">截流人</th><th style="width:55px">性别</th>
+      <th style="width:80px">地区</th><th>客户情况</th><th style="width:80px">对接人</th>
+      <th style="width:70px">状态</th><th style="width:140px">操作</th>
+    </tr></thead><tbody>
+      ${res.rows.map(r => `<tr data-id="${r.id}">
+        <td class="num muted">${esc(r.lead_date || '—')}</td>
+        <td class="num"><b>${esc(r.contact || '—')}</b></td>
+        <td>${esc(r.source || '—')}</td>
+        <td class="num">${esc(r.uid || '—')}</td>
+        <td>${esc(r.interceptor || '—')}</td>
+        <td>${esc(r.gender || '—')}</td>
+        <td>${esc(r.ip_region || '—')}</td>
+        <td><div class="remark-preview" title="${esc(r.situation || '')}">${esc(r.situation || '—')}</div>${r.remark ? `<div class="muted remark-preview" style="font-size:12px;margin-top:3px">备注：${esc(r.remark)}</div>` : ''}</td>
+        <td>${esc(r.dock_person || '—')}</td>
+        <td>${esc(r.status || '—')}</td>
+        <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-edit="${r.id}">编辑</button><button class="link-btn danger" data-del="${r.id}">删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="11" class="empty">暂无客资信息</td></tr>'}
+      </tbody></table>`;
+    renderPager(ts, res.total, loadLeads);
+    $$('#lead-table [data-detail]').forEach(b => b.onclick = () => leadDetailModal(res.rows.find(x => x.id === +b.dataset.detail)));
+    $$('#lead-table [data-edit]').forEach(b => b.onclick = () => leadForm(res.rows.find(x => x.id === +b.dataset.edit)));
+    $$('#lead-table [data-del]').forEach(b => b.onclick = () => confirmDelete('确定删除这条客资信息吗？', async () => {
+      await api('leads/' + b.dataset.del, { method: 'DELETE' }); toast('已删除', 'ok'); loadLeads();
+    }));
+  }
+
+  function leadForm(row) {
+    openForm(row ? '编辑客资' : '新增客资', [{ title: '客资信息', fields: [
+      { name: 'lead_date', label: '日期', value: row?.lead_date, type: 'date' },
+      { name: 'contact', label: '联系方式', value: row?.contact },
+      { name: 'source', label: '客户来源', value: row?.source },
+      { name: 'uid', label: 'uid', value: row?.uid },
+      { name: 'interceptor', label: '截流人', value: row?.interceptor },
+      { name: 'gender', label: '性别', value: row?.gender },
+      { name: 'ip_region', label: 'ip（地区）', value: row?.ip_region },
+      { name: 'dock_person', label: '对接人', value: row?.dock_person },
+      { name: 'status', label: '状态', value: row?.status },
+      { name: 'situation', label: '客户情况', value: row?.situation, textarea: true, rows: 4 },
+      { name: 'remark', label: '备注', value: row?.remark, textarea: true },
+    ]}], async (d) => {
+      if (row) await api('leads/' + row.id, { method: 'PUT', body: JSON.stringify(d) });
+      else await api('leads', { method: 'POST', body: JSON.stringify(d) });
+      toast(row ? '客资已更新' : '客资已添加', 'ok'); loadLeads(); initFilters();
+    });
+  }
+}
+
+/* ---------------- lookup: 客资查询（运营独立查询） ---------------- */
+function renderLookup(root) {
+  const cards = [
+    ['uid', '按 uid 查询', '输入平台 uid 精确查询'],
+    ['contact', '按联系方式查询', '输入手机号 / 微信 / QQ 等精确查询'],
+  ];
+  root.innerHTML = `<div class="lookup-grid">${cards.map(([field, title, sub]) => `
+    <div class="card"><div class="card-head"><h3>${title}</h3><small>${sub}</small></div>
+      <div class="card-body">
+        <div style="display:flex;gap:8px">
+          <input id="lookup-${field}" placeholder="${field === 'uid' ? '请输入 uid…' : '请输入联系方式…'}" style="flex:1">
+          <button class="btn btn-primary" id="lookup-btn-${field}">查询</button>
+        </div>
+        <div id="lookup-result-${field}" style="margin-top:14px"><span class="muted">输入后点「查询」，结果独立显示在本区域</span></div>
+      </div></div>`).join('')}</div>`;
+  cards.forEach(([field]) => bind(field));
+
+  function bind(field) {
+    const inp = $(`#lookup-${field}`), out = $(`#lookup-result-${field}`), btn = $(`#lookup-btn-${field}`);
+    const label = field === 'uid' ? 'uid' : '联系方式';
+    const run = async () => {
+      const kw = inp.value.trim();
+      if (!kw) return toast('请输入要查询的' + label, 'err');
+      btn.disabled = true; btn.textContent = '查询中…';
+      try {
+        const res = await api('lookup?' + field + '=' + encodeURIComponent(kw));
+        out.innerHTML = res.exists
+          ? `<div class="lookup-status ok">存在重复 · 共 ${res.count} 条</div>`
+          : `<div class="lookup-status none">无重复 · 库中不存在该${label}</div>`;
+      } catch (ex) { toast(ex.message, 'err'); }
+      finally { btn.disabled = false; btn.textContent = '查询'; }
+    };
+    btn.onclick = run;
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
+  }
+}
+
 /* ---------------- options ---------------- */
 function renderOptions(root) {
   const editable = can('options', 'edit');
@@ -1066,6 +1206,10 @@ const MENU_TREE = [
   { label: '运营', icon: '◰', children: [
     { key: 'reports', label: '客资上报', icon: '◰' },
     { key: 'review', label: '客资列表', icon: '✓' },
+    { key: 'lookup', label: '客资查询', icon: '⌕' },
+  ] },
+  { label: '客资管理', icon: '☷', children: [
+    { key: 'leads', label: '客资信息', icon: '☷' },
   ] },
   { label: '系统', icon: '⚙', children: [
     { key: 'users', label: '组员管理', icon: '♟' },

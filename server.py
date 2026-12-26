@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""网络部账号管理后台 —— 零第三方依赖（导出 Excel 时可选 openpyxl）"""
+"""网络部账号管理后台 —— MySQL 存储（依赖 pymysql，导出 Excel 时可选 openpyxl）"""
 import argparse
 import base64
+import decimal
 import hashlib
 import hmac
 import json
@@ -9,7 +10,6 @@ import mimetypes
 import os
 import re
 import secrets
-import sqlite3
 import sys
 import threading
 import urllib.parse
@@ -23,6 +23,7 @@ BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
 STATIC = BASE / "static"
 DB_FILE = DATA / "app.db"
+MYSQL_CONFIG_FILE = DATA / "mysql.json"
 SEED_FILE = DATA / "seed.json"
 UPLOAD_DIR = DATA / "uploads"
 MAX_UPLOAD_SIZE = 8 * 1024 * 1024
@@ -54,7 +55,7 @@ OPTION_CATEGORIES = ["负责人", "运营人", "主副卡", "使用状态", "账
 PERM_NAMES = {
     "dashboard": "仪表盘", "devices": "设备账号", "sims": "手机卡", "wechats": "微信号",
     "notes": "备注日志", "cancelled": "注销卡", "options": "选项字典",
-    "reports": "客资上报", "review": "客资列表",
+    "reports": "客资上报", "review": "客资列表", "leads": "客资信息", "lookup": "客资查询",
     "logs": "操作日志", "settings": "系统设置", "users": "组员管理",
 }
 PERM_KEYS = list(PERM_NAMES.keys())
@@ -62,11 +63,11 @@ DEFAULT_ROLES = {
     "super_admin": ("超级管理员", "全部菜单与操作权限，含账号权限管理", {k: "edit" for k in PERM_KEYS}),
     "operator": ("运营管理员", "可查看并编辑业务数据，不能管理账号权限与系统设置", {
         "dashboard": "view", "devices": "edit", "sims": "edit", "wechats": "edit",
-        "notes": "edit", "cancelled": "edit", "options": "edit", "reports": "edit", "review": "none", "logs": "view",
+        "notes": "edit", "cancelled": "edit", "options": "edit", "reports": "edit", "review": "none", "leads": "none", "lookup": "edit", "logs": "view",
     }),
     "viewer": ("只读查看", "仅可查看业务数据，不能新增、编辑、删除或改状态", {
         "dashboard": "view", "devices": "view", "sims": "view", "wechats": "view",
-        "notes": "view", "cancelled": "view", "reports": "view", "review": "none",
+        "notes": "view", "cancelled": "view", "reports": "view", "review": "none", "leads": "none", "lookup": "none",
     }),
 }
 
@@ -75,18 +76,167 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _json_default(o):
+    if isinstance(o, decimal.Decimal):
+        return int(o) if o == int(o) else float(o)
+    raise TypeError("Object of type %s is not JSON serializable" % type(o).__name__)
+
+
 _DB_LOCK = threading.RLock()
 _DB_CONN = None
+
+
+def mysql_config():
+    cfg = {}
+    if MYSQL_CONFIG_FILE.exists():
+        cfg = json.loads(MYSQL_CONFIG_FILE.read_text(encoding="utf-8"))
+    return {
+        "host": os.environ.get("MYSQL_HOST", cfg.get("host", "127.0.0.1")),
+        "port": int(os.environ.get("MYSQL_PORT", cfg.get("port", 3306))),
+        "user": os.environ.get("MYSQL_USER", cfg.get("user", "account_admin")),
+        "password": os.environ.get("MYSQL_PASSWORD", cfg.get("password", "")),
+        "database": os.environ.get("MYSQL_DATABASE", cfg.get("database", "account_admin")),
+    }
+
+
+def to_mysql_sql(sql):
+    s = sql.replace("INSERT OR IGNORE INTO", "INSERT IGNORE INTO")
+    s = s.replace("INSERT OR REPLACE INTO", "REPLACE INTO")
+    out, quote, i = [], None, 0
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(s):
+                i += 1
+                out.append(s[i])
+            elif ch == quote:
+                if i + 1 < len(s) and s[i + 1] == quote:
+                    i += 1
+                    out.append(s[i])
+                else:
+                    quote = None
+        else:
+            if ch in ("'", '"', "`"):
+                quote = ch
+                out.append(ch)
+            elif ch == "?":
+                out.append("%s")
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class Row(tuple):
+    """兼容 sqlite3.Row 的按列名/下标访问。"""
+
+    def __new__(cls, values, names):
+        obj = super().__new__(cls, values)
+        obj._names = names
+        return obj
+
+    def keys(self):
+        return self._names
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                idx = self._names.index(key)
+            except ValueError:
+                raise KeyError(key)
+            return super().__getitem__(idx)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (KeyError, IndexError):
+            return default
+
+    def __contains__(self, key):
+        if isinstance(key, str):
+            return key in self._names
+        return super().__contains__(key)
+
+
+class Result:
+    def __init__(self, rows, lastrowid=0, rowcount=0):
+        self._rows = rows
+        self.lastrowid = lastrowid
+        self.rowcount = rowcount
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class MySQLConn:
+    def __init__(self):
+        self._conn = None
+
+    def connect(self):
+        import pymysql
+        if self._conn is None:
+            cfg = mysql_config()
+            self._conn = pymysql.connect(
+                host=cfg["host"], port=cfg["port"], user=cfg["user"],
+                password=cfg["password"], database=cfg["database"],
+                charset="utf8mb4", autocommit=True)
+        else:
+            try:
+                self._conn.ping(reconnect=True)
+            except Exception:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                return self.connect()
+        return self._conn
+
+    def execute(self, sql, params=()):
+        sql = to_mysql_sql(sql)
+        with self.connect().cursor() as cur:
+            cur.execute(sql, params)
+            names = [d[0] for d in cur.description] if cur.description else []
+            rows = [Row(r, names) for r in cur.fetchall()] if names else []
+            return Result(rows, cur.lastrowid, cur.rowcount)
+
+    def executescript(self, script):
+        for stmt in script.split(";"):
+            stmt = stmt.strip()
+            if stmt:
+                self.execute(stmt)
+
+    def commit(self):
+        pass
 
 
 def db():
     global _DB_CONN
     if _DB_CONN is None:
-        _DB_CONN = sqlite3.connect(DB_FILE, timeout=20, check_same_thread=False, isolation_level=None)
-        _DB_CONN.row_factory = sqlite3.Row
-        _DB_CONN.execute("PRAGMA journal_mode=WAL")
-        _DB_CONN.execute("PRAGMA busy_timeout=10000")
+        _DB_CONN = MySQLConn()
     return _DB_CONN
+
+
+def table_columns(conn, table):
+    return [r[0] for r in conn.execute(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION", (table,)).fetchall()]
+
+
+def ensure_index(conn, name, table, col):
+    exists = conn.execute(
+        "SELECT 1 FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s LIMIT 1", (table, name)).fetchone()
+    if not exists:
+        conn.execute("CREATE INDEX %s ON %s(%s)" % (name, table, col))
 
 
 def hash_pw(password, salt=None):
@@ -194,124 +344,136 @@ def ensure_org_tree(conn):
 def init_schema(conn):
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS admins (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL UNIQUE,
-        salt TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        last_login TEXT
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        username VARCHAR(191) NOT NULL UNIQUE,
+        salt VARCHAR(191) NOT NULL,
+        password_hash VARCHAR(191) NOT NULL,
+        created_at VARCHAR(32) NOT NULL,
+        last_login VARCHAR(32)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS roles (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        code TEXT NOT NULL UNIQUE,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        permissions TEXT NOT NULL DEFAULT '{}',
-        system INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        code VARCHAR(191) NOT NULL UNIQUE,
+        name VARCHAR(191) NOT NULL,
+        description VARCHAR(500) NOT NULL DEFAULT '',
+        permissions VARCHAR(4000) NOT NULL DEFAULT '{}',
+        `system` INTEGER NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS org_units (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
         parent_id INTEGER,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
+        name VARCHAR(191) NOT NULL,
+        description VARCHAR(500) NOT NULL DEFAULT '',
         sort_order INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-    );
+        created_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS org_permissions (
         org_id INTEGER NOT NULL,
-        menu_key TEXT NOT NULL,
-        level TEXT NOT NULL,
+        menu_key VARCHAR(64) NOT NULL,
+        level VARCHAR(16) NOT NULL,
         PRIMARY KEY(org_id, menu_key)
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS admin_permissions (
         admin_id INTEGER NOT NULL,
-        menu_key TEXT NOT NULL,
-        level TEXT NOT NULL,
+        menu_key VARCHAR(64) NOT NULL,
+        level VARCHAR(16) NOT NULL,
         PRIMARY KEY(admin_id, menu_key)
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS sessions (
-        token TEXT PRIMARY KEY,
+        token VARCHAR(191) PRIMARY KEY,
         admin_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        FOREIGN KEY(admin_id) REFERENCES admins(id) ON DELETE CASCADE
-    );
+        created_at VARCHAR(32) NOT NULL,
+        expires_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS devices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        device_no TEXT NOT NULL DEFAULT '', operator TEXT NOT NULL DEFAULT '',
-        slot1_number TEXT NOT NULL DEFAULT '', slot1_carrier TEXT NOT NULL DEFAULT '',
-        slot1_douyin_uid TEXT NOT NULL DEFAULT '', slot1_bind_number TEXT NOT NULL DEFAULT '',
-        slot1_status TEXT NOT NULL DEFAULT '', slot2_number TEXT NOT NULL DEFAULT '',
-        slot2_carrier TEXT NOT NULL DEFAULT '', slot2_douyin_uid TEXT NOT NULL DEFAULT '',
-        slot2_bind_number TEXT NOT NULL DEFAULT '', slot2_status TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        device_no VARCHAR(255) NOT NULL DEFAULT '', operator VARCHAR(255) NOT NULL DEFAULT '',
+        slot1_number VARCHAR(255) NOT NULL DEFAULT '', slot1_carrier VARCHAR(255) NOT NULL DEFAULT '',
+        slot1_douyin_uid VARCHAR(255) NOT NULL DEFAULT '', slot1_bind_number VARCHAR(255) NOT NULL DEFAULT '',
+        slot1_status VARCHAR(255) NOT NULL DEFAULT '', slot2_number VARCHAR(255) NOT NULL DEFAULT '',
+        slot2_carrier VARCHAR(255) NOT NULL DEFAULT '', slot2_douyin_uid VARCHAR(255) NOT NULL DEFAULT '',
+        slot2_bind_number VARCHAR(255) NOT NULL DEFAULT '', slot2_status VARCHAR(255) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS sims (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        card_no TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
-        phone TEXT NOT NULL DEFAULT '', card_type TEXT NOT NULL DEFAULT '',
-        usage_status TEXT NOT NULL DEFAULT '', douyin_status TEXT NOT NULL DEFAULT '',
-        bound_apps TEXT NOT NULL DEFAULT '', remark TEXT NOT NULL DEFAULT '',
-        carrier TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        card_no VARCHAR(255) NOT NULL DEFAULT '', name VARCHAR(255) NOT NULL DEFAULT '',
+        phone VARCHAR(255) NOT NULL DEFAULT '', card_type VARCHAR(255) NOT NULL DEFAULT '',
+        usage_status VARCHAR(255) NOT NULL DEFAULT '', douyin_status VARCHAR(255) NOT NULL DEFAULT '',
+        bound_apps VARCHAR(1000) NOT NULL DEFAULT '', remark VARCHAR(2000) NOT NULL DEFAULT '',
+        carrier VARCHAR(255) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS wechats (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        operator TEXT NOT NULL DEFAULT '', nickname TEXT NOT NULL DEFAULT '',
-        wechat_id TEXT NOT NULL DEFAULT '', password TEXT NOT NULL DEFAULT '',
-        bind_phone TEXT NOT NULL DEFAULT '', real_name TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        operator VARCHAR(255) NOT NULL DEFAULT '', nickname VARCHAR(255) NOT NULL DEFAULT '',
+        wechat_id VARCHAR(255) NOT NULL DEFAULT '', password VARCHAR(255) NOT NULL DEFAULT '',
+        bind_phone VARCHAR(255) NOT NULL DEFAULT '', real_name VARCHAR(255) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS notes (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        note_date TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '',
-        name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
-        card_type TEXT NOT NULL DEFAULT '', usage_status TEXT NOT NULL DEFAULT '',
-        douyin_status TEXT NOT NULL DEFAULT '', bound_apps TEXT NOT NULL DEFAULT '',
-        remark TEXT NOT NULL DEFAULT '', carrier TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        note_date VARCHAR(32) NOT NULL DEFAULT '', content VARCHAR(2000) NOT NULL DEFAULT '',
+        name VARCHAR(255) NOT NULL DEFAULT '', phone VARCHAR(255) NOT NULL DEFAULT '',
+        card_type VARCHAR(255) NOT NULL DEFAULT '', usage_status VARCHAR(255) NOT NULL DEFAULT '',
+        douyin_status VARCHAR(255) NOT NULL DEFAULT '', bound_apps VARCHAR(1000) NOT NULL DEFAULT '',
+        remark VARCHAR(2000) NOT NULL DEFAULT '', carrier VARCHAR(255) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS cancelled (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        phone TEXT NOT NULL DEFAULT '', remark TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        phone VARCHAR(255) NOT NULL DEFAULT '', remark VARCHAR(2000) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS reports (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        remark TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
-        username TEXT NOT NULL DEFAULT '',
-        review_status TEXT NOT NULL DEFAULT 'pending', review_note TEXT NOT NULL DEFAULT '',
-        reviewed_by TEXT NOT NULL DEFAULT '', reviewed_at TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        remark VARCHAR(2000) NOT NULL DEFAULT '', files VARCHAR(4000) NOT NULL DEFAULT '[]',
+        username VARCHAR(191) NOT NULL DEFAULT '',
+        review_status VARCHAR(32) NOT NULL DEFAULT 'pending', review_note VARCHAR(2000) NOT NULL DEFAULT '',
+        reviewed_by VARCHAR(191) NOT NULL DEFAULT '', reviewed_at VARCHAR(32) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS leads (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        lead_date VARCHAR(64) NOT NULL DEFAULT '', contact VARCHAR(191) NOT NULL DEFAULT '',
+        source VARCHAR(255) NOT NULL DEFAULT '', uid VARCHAR(191) NOT NULL DEFAULT '',
+        interceptor VARCHAR(255) NOT NULL DEFAULT '', gender VARCHAR(64) NOT NULL DEFAULT '',
+        ip_region VARCHAR(255) NOT NULL DEFAULT '', situation VARCHAR(2000) NOT NULL DEFAULT '',
+        dock_person VARCHAR(255) NOT NULL DEFAULT '', status VARCHAR(255) NOT NULL DEFAULT '',
+        remark VARCHAR(2000) NOT NULL DEFAULT '', created_by VARCHAR(191) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS options (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        category TEXT NOT NULL, value TEXT NOT NULL,
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        category VARCHAR(191) NOT NULL, value VARCHAR(191) NOT NULL,
         sort_order INTEGER NOT NULL DEFAULT 0,
         UNIQUE(category, value)
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS audit_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        admin TEXT NOT NULL, action TEXT NOT NULL, entity TEXT NOT NULL,
-        entity_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL
-    );
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        admin VARCHAR(191) NOT NULL, action VARCHAR(64) NOT NULL, entity VARCHAR(64) NOT NULL,
+        entity_id VARCHAR(64) NOT NULL DEFAULT '', detail VARCHAR(2000) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     """)
-    admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)").fetchall()]
+    ensure_index(conn, "idx_leads_date", "leads", "lead_date")
+    ensure_index(conn, "idx_leads_contact", "leads", "contact")
+    admin_cols = table_columns(conn, "admins")
     if "role_id" not in admin_cols:
         conn.execute("ALTER TABLE admins ADD COLUMN role_id INTEGER")
     if "org_id" not in admin_cols:
         conn.execute("ALTER TABLE admins ADD COLUMN org_id INTEGER")
     if "plain_password" not in admin_cols:
-        conn.execute("ALTER TABLE admins ADD COLUMN plain_password TEXT")
-    cancelled_cols = [r[1] for r in conn.execute("PRAGMA table_info(cancelled)").fetchall()]
+        conn.execute("ALTER TABLE admins ADD COLUMN plain_password VARCHAR(500)")
+    cancelled_cols = table_columns(conn, "cancelled")
     if "remark" not in cancelled_cols:
-        conn.execute("ALTER TABLE cancelled ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
-    report_cols = [r[1] for r in conn.execute("PRAGMA table_info(reports)").fetchall()]
-    for col, ddl in (("review_status", "TEXT NOT NULL DEFAULT 'pending'"),
-                     ("review_note", "TEXT NOT NULL DEFAULT ''"),
-                     ("reviewed_by", "TEXT NOT NULL DEFAULT ''"),
-                     ("reviewed_at", "TEXT NOT NULL DEFAULT ''")):
+        conn.execute("ALTER TABLE cancelled ADD COLUMN remark VARCHAR(2000) NOT NULL DEFAULT ''")
+    report_cols = table_columns(conn, "reports")
+    for col, ddl in (("review_status", "VARCHAR(32) NOT NULL DEFAULT 'pending'"),
+                     ("review_note", "VARCHAR(2000) NOT NULL DEFAULT ''"),
+                     ("reviewed_by", "VARCHAR(191) NOT NULL DEFAULT ''"),
+                     ("reviewed_at", "VARCHAR(32) NOT NULL DEFAULT ''")):
         if col not in report_cols:
             conn.execute("ALTER TABLE reports ADD COLUMN %s %s" % (col, ddl))
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -327,6 +489,12 @@ def init_schema(conn):
         if "review" not in perms:
             perms["review"] = "edit" if r["code"] == "super_admin" else "none"
             changed = True
+        if "leads" not in perms:
+            perms["leads"] = "edit" if r["code"] == "super_admin" else "none"
+            changed = True
+        if "lookup" not in perms:
+            perms["lookup"] = "edit" if r["code"] in ("super_admin", "operator") else "none"
+            changed = True
         if changed:
             conn.execute("UPDATE roles SET permissions=? WHERE id=?",
                          (json.dumps(perms, ensure_ascii=False), r["id"]))
@@ -335,7 +503,7 @@ def init_schema(conn):
                      (encrypt_pw(pw), uname))
     for code, (name, desc, perms) in DEFAULT_ROLES.items():
         if not conn.execute("SELECT 1 FROM roles WHERE code=?", (code,)).fetchone():
-            conn.execute("INSERT INTO roles(code,name,description,permissions,system,created_at) VALUES(?,?,?,?,1,?)",
+            conn.execute("INSERT INTO roles(code,name,description,permissions,`system`,created_at) VALUES(?,?,?,?,1,?)",
                          (code, name, desc, json.dumps(perms, ensure_ascii=False), now()))
     super_id = conn.execute("SELECT id FROM roles WHERE code='super_admin'").fetchone()["id"]
     conn.execute("UPDATE admins SET role_id=? WHERE role_id IS NULL", (super_id,))
@@ -391,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- helpers ----------
     def send_json(self, obj, status=200, extra_headers=None):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(obj, ensure_ascii=False, default=_json_default).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -645,6 +813,15 @@ class Handler(BaseHTTPRequestHandler):
             if not admin["is_super"]:
                 raise APIError(403, "仅超级管理员可查看并审核客资列表")
             return self.review_api(conn, method, admin, sub, q)
+        if root == "leads":
+            if not admin["is_super"]:
+                raise APIError(403, "仅超级管理员可查看并维护客资信息")
+            return self.leads_api(conn, method, admin, sub, q)
+        if root == "lookup":
+            self.require_perm(admin, "lookup", "view" if method == "GET" else "edit")
+            if method == "GET":
+                return self.lookup_api(conn, admin, q)
+            raise APIError(405, "方法不允许")
         if root == "logs" and method == "GET":
             self.require_perm(admin, "logs")
             rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
@@ -871,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def roles_api(self, conn, method, admin, sub):
         if method == "GET" and not sub:
-            rows = conn.execute("SELECT * FROM roles ORDER BY system DESC, id").fetchall()
+            rows = conn.execute("SELECT * FROM roles ORDER BY `system` DESC, id").fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -891,7 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
             perms = self.validate_perms(body.get("permissions", {}), admin)
             code = "role_" + secrets.token_hex(4)
             cur = conn.execute(
-                "INSERT INTO roles(code,name,description,permissions,system,created_at) VALUES(?,?,?,?,0,?)",
+                "INSERT INTO roles(code,name,description,permissions,`system`,created_at) VALUES(?,?,?,?,0,?)",
                 (code, name, desc, json.dumps(perms, ensure_ascii=False), now()))
             audit(conn, admin["username"], "新增角色", "role", cur.lastrowid, name)
             conn.commit()
@@ -1096,7 +1273,7 @@ class Handler(BaseHTTPRequestHandler):
             """SELECT status, SUM(cnt) AS cnt FROM (
                  SELECT slot1_status AS status, COUNT(*) AS cnt FROM devices WHERE TRIM(slot1_status)<>'' GROUP BY slot1_status
                  UNION ALL SELECT slot2_status, COUNT(*) FROM devices WHERE TRIM(slot2_status)<>'' GROUP BY slot2_status
-               ) GROUP BY status ORDER BY cnt DESC""")]
+               ) t GROUP BY status ORDER BY cnt DESC""")]
         d["sim_usage"] = [dict(r) for r in conn.execute(
             "SELECT usage_status AS name, COUNT(*) AS cnt FROM sims GROUP BY usage_status ORDER BY cnt DESC")]
         d["sim_douyin"] = [dict(r) for r in conn.execute(
@@ -1105,7 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
             """SELECT carrier AS name, SUM(cnt) AS cnt FROM (
                  SELECT slot1_carrier AS carrier, COUNT(*) AS cnt FROM devices WHERE TRIM(slot1_carrier)<>'' GROUP BY slot1_carrier
                  UNION ALL SELECT slot2_carrier, COUNT(*) FROM devices WHERE TRIM(slot2_carrier)<>'' GROUP BY slot2_carrier
-               ) GROUP BY carrier ORDER BY cnt DESC""")]
+               ) t GROUP BY carrier ORDER BY cnt DESC""")]
         d["top_operators"] = [dict(r) for r in conn.execute(
             """SELECT operator AS name, COUNT(*) AS cnt FROM devices
                WHERE TRIM(operator)<>'' AND operator NOT IN ('刷机','养号','注销中','禁言','后勤')
@@ -1506,6 +1683,93 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
+    LEAD_FIELDS = ("lead_date", "contact", "source", "uid", "interceptor", "gender",
+                   "ip_region", "situation", "dock_person", "status", "remark")
+
+    def leads_api(self, conn, method, admin, sub, q):
+        if method == "GET" and not sub:
+            where, params = [], []
+            kw = self.clean(q.get("q", ""), 100)
+            if kw:
+                where.append("(contact LIKE ? OR uid LIKE ? OR situation LIKE ? OR interceptor LIKE ? OR dock_person LIKE ? OR remark LIKE ?)")
+                params += ["%" + kw + "%"] * 6
+            for field in ("month", "source", "interceptor", "dock_person", "status", "gender"):
+                val = self.clean(q.get(field, ""), 100)
+                if val:
+                    if field == "month":
+                        where.append("lead_date LIKE ?")
+                        params.append(val + "%")
+                    else:
+                        where.append(field + "=?")
+                        params.append(val)
+            cond = (" WHERE " + " AND ".join(where)) if where else ""
+            total = conn.execute("SELECT COUNT(*) FROM leads" + cond, params).fetchone()[0]
+            page = max(1, int(q.get("page", 1) or 1))
+            size = min(200, max(1, int(q.get("size", 20) or 20)))
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM leads" + cond + " ORDER BY lead_date DESC, id DESC LIMIT ? OFFSET ?",
+                params + [size, (page - 1) * size]).fetchall()]
+            opts = {}
+            for field in ("source", "interceptor", "dock_person", "status", "gender"):
+                opts[field] = [r[0] for r in conn.execute(
+                    f"SELECT DISTINCT {field} FROM leads WHERE TRIM({field})<>'' ORDER BY {field}").fetchall()]
+            months = [r[0] for r in conn.execute(
+                "SELECT DISTINCT SUBSTR(lead_date,1,7) FROM leads WHERE LENGTH(lead_date)>=7 ORDER BY 1 DESC").fetchall()]
+            return self.send_json({"ok": True, "rows": rows, "total": total, "options": opts, "months": months})
+        if method == "POST" and not sub:
+            body = self.read_json()
+            vals = {f: self.clean(body.get(f, ""), 2000 if f == "situation" else 200) for f in self.LEAD_FIELDS}
+            if not vals["contact"] and not vals["uid"]:
+                raise APIError(400, "联系方式和 uid 至少填写一项")
+            t = now()
+            cur = conn.execute(
+                "INSERT INTO leads(%s, created_by, created_at, updated_at) VALUES(%s)" %
+                (",".join(self.LEAD_FIELDS), ",".join(["?"] * (len(self.LEAD_FIELDS) + 3))),
+                [vals[f] for f in self.LEAD_FIELDS] + [admin["username"], t, t])
+            audit(conn, admin["username"], "新增客资", "客资信息", cur.lastrowid, vals["contact"] or vals["uid"])
+            conn.commit()
+            return self.send_json({"ok": True, "id": cur.lastrowid})
+        if method == "PUT" and sub:
+            row = conn.execute("SELECT * FROM leads WHERE id=?", (int(sub),)).fetchone()
+            if not row:
+                raise APIError(404, "记录不存在")
+            body = self.read_json()
+            vals = {f: self.clean(body.get(f, row[f]), 2000 if f == "situation" else 200) for f in self.LEAD_FIELDS}
+            if not vals["contact"] and not vals["uid"]:
+                raise APIError(400, "联系方式和 uid 至少填写一项")
+            conn.execute("UPDATE leads SET %s, updated_at=? WHERE id=?" % ",".join(f + "=?" for f in self.LEAD_FIELDS),
+                         [vals[f] for f in self.LEAD_FIELDS] + [now(), int(sub)])
+            audit(conn, admin["username"], "编辑客资", "客资信息", sub, vals["contact"] or vals["uid"])
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "DELETE" and sub:
+            row = conn.execute("SELECT * FROM leads WHERE id=?", (int(sub),)).fetchone()
+            if not row:
+                raise APIError(404, "记录不存在")
+            conn.execute("DELETE FROM leads WHERE id=?", (int(sub),))
+            audit(conn, admin["username"], "删除客资", "客资信息", sub, row["contact"] or row["uid"])
+            conn.commit()
+            return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
+
+    def lookup_api(self, conn, admin, q):
+        uid = self.clean(q.get("uid", ""), 200)
+        contact = self.clean(q.get("contact", ""), 200)
+        if uid:
+            field, kw = "uid", uid
+        elif contact:
+            field, kw = "contact", contact
+        else:
+            raise APIError(400, "请输入 uid 或联系方式")
+        rows = [dict(r) for r in conn.execute(
+            "SELECT lead_date, contact, source, uid, interceptor, gender, ip_region, situation, "
+            "dock_person, status, remark FROM leads WHERE %s=? ORDER BY lead_date DESC, id DESC LIMIT 50" % field,
+            (kw,)).fetchall()]
+        audit(conn, admin["username"], "查询客资", "客资查询", "", f"{field}: {kw} → {len(rows)}条")
+        conn.commit()
+        return self.send_json({"ok": True, "field": field, "keyword": kw,
+                               "exists": bool(rows), "count": len(rows), "rows": rows})
+
     # ---------- Excel export ----------
     def export_xlsx(self, conn, admin):
         try:
@@ -1586,6 +1850,17 @@ class Handler(BaseHTTPRequestHandler):
             ws.cell(r, 7, status_label.get(p["review_status"], p["review_status"]))
             ws.cell(r, 8, p["review_note"])
             ws.cell(r, 9, p["reviewed_by"])
+        if admin["is_super"]:
+            ws = wb.create_sheet("客资信息")
+            heads = ["日期", "联系方式", "客户来源", "uid", "截流人", "性别", "ip(地区)",
+                     "客户情况", "对接人", "状态", "备注", "录入人", "录入时间"]
+            for i, h in enumerate(heads, 3):
+                ws.cell(1, i, h)
+            lead_cols = ("lead_date", "contact", "source", "uid", "interceptor", "gender",
+                         "ip_region", "situation", "dock_person", "status", "remark", "created_by", "created_at")
+            for r, ld in enumerate(conn.execute("SELECT * FROM leads ORDER BY lead_date DESC, id DESC").fetchall(), 2):
+                for i, c in enumerate(lead_cols, 3):
+                    ws.cell(r, i, ld[c])
         ws = wb.create_sheet("下拉菜单")
         for i, cat in enumerate(OPTION_CATEGORIES, 2):
             ws.cell(2, i, cat).font = head_font
