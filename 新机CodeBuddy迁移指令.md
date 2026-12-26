@@ -1,17 +1,18 @@
 # 新机器 CodeBuddy 迁移执行指令（整套迁移，含 MySQL 数据库）
 
-> 本文件是给**新机器上的 CodeBuddy** 直接照着执行的任务说明，不含任何明文密码，可随代码提交到 Git。
+> 本文件是给**新机器上的 CodeBuddy** 直接照着执行的任务说明，可随代码提交到 Git。
 > 目标：把「网络部账号管理后台」的代码、MySQL 全库数据、凭证图片完整迁到本机并跑起来。
+> **新机 MySQL 数据库账号 `account_admin` 的密码统一固定为 `123456`**，不要向用户询问、不要沿用旧机密码；`data/mysql.json` 里也直接填 `123456`。这个密码只是后台服务连接 MySQL 用的，与后台登录账号 `admin` 的密码无关。
 
 ## 开始前：向用户索取以下输入
 
-执行前先确认用户已把下面 3 项拷到新机器（旧机 `data/` 目录整体拷贝即可）：
+执行前先确认用户已把下面 2 项拷到新机器：
 
 1. `account_admin.sql` —— MySQL 全库导出文件（旧机已备好当前快照 `data/account_admin.sql`，约 626KB；正式切机前请旧机停服务后重新导出一次）
 2. `data/uploads/` —— 客资上报的凭证图片目录（**不在 MySQL 里，必须单独拷**）
-3. `data/mysql.json` —— 数据库连接配置，含当前数据库密码（若用户没有，就由用户指定新密码，按第 5 步建库并手写该文件）
 
-同时确认：MySQL root 密码（自建容器时由用户指定，下文用 `<MySQL root 密码>` 占位）、数据库密码（下文用 `<数据库密码>` 占位）。
+`data/mysql.json` **不要拷旧机的**，新机按第 4 步直接手写，密码填 `123456`。
+MySQL root 密码也统一用 `123456`（仅新机自建容器时），CodeBuddy 无需再向用户询问任何密码。
 
 ## 执行步骤
 
@@ -33,7 +34,7 @@ docker --version     # macOS 用 OrbStack 提供 docker 命令
 
 ```bash
 docker run -d --name mysql-docker -p 3306:3306 \
-  -e MYSQL_ROOT_PASSWORD='<MySQL root 密码>' \
+  -e MYSQL_ROOT_PASSWORD='123456' \
   -e MYSQL_DATABASE=test_db \
   -v mysql-data:/var/lib/mysql \
   mysql:8.0
@@ -71,25 +72,25 @@ data/
 └── mysql.json          # 连接配置
 ```
 
-`data/mysql.json` 格式（`password` 必须与第 5 步建库密码一致）：
+`data/mysql.json` 格式（`password` 固定填 `123456`，与第 5 步建库密码一致）：
 
 ```json
 {
   "host": "127.0.0.1",
   "port": 3306,
   "user": "account_admin",
-  "password": "<数据库密码>",
+  "password": "123456",
   "database": "account_admin"
 }
 ```
 
 ### 5. 建库和账号
 
-用 MySQL root 执行（密码按新机实际 root 密码）：
+用 MySQL root 执行（新机自建容器时 root 密码统一为 `123456`）：
 
 ```sql
 CREATE DATABASE IF NOT EXISTS account_admin DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'account_admin'@'%' IDENTIFIED BY '<数据库密码>';
+CREATE USER IF NOT EXISTS 'account_admin'@'%' IDENTIFIED BY '123456';
 GRANT ALL PRIVILEGES ON account_admin.* TO 'account_admin'@'%';
 FLUSH PRIVILEGES;
 ```
@@ -97,9 +98,9 @@ FLUSH PRIVILEGES;
 容器方式：
 
 ```bash
-docker exec -it mysql-docker mysql -uroot -p'<MySQL root 密码>' -e "
+docker exec -it mysql-docker mysql -uroot -p'123456' -e "
 CREATE DATABASE IF NOT EXISTS account_admin DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'account_admin'@'%' IDENTIFIED BY '<数据库密码>';
+CREATE USER IF NOT EXISTS 'account_admin'@'%' IDENTIFIED BY '123456';
 GRANT ALL PRIVILEGES ON account_admin.* TO 'account_admin'@'%';
 FLUSH PRIVILEGES;
 "
@@ -109,14 +110,14 @@ FLUSH PRIVILEGES;
 
 ```bash
 # macOS / Linux / Git Bash
-mysql -h127.0.0.1 -P3306 -uaccount_admin -p'<数据库密码>' \
+mysql -h127.0.0.1 -P3306 -uaccount_admin -p'123456' \
   --default-character-set=utf8mb4 account_admin < data/account_admin.sql
 ```
 
 Windows PowerShell 不支持 `<` 重定向，改用：
 
 ```powershell
-Get-Content -Encoding UTF8 data/account_admin.sql | mysql -h127.0.0.1 -P3306 -uaccount_admin -p'<数据库密码>' --default-character-set=utf8mb4 account_admin
+Get-Content -Encoding UTF8 data/account_admin.sql | mysql -h127.0.0.1 -P3306 -uaccount_admin -p'123456' --default-character-set=utf8mb4 account_admin
 ```
 
 ### 7. 核对导入结果
@@ -124,7 +125,7 @@ Get-Content -Encoding UTF8 data/account_admin.sql | mysql -h127.0.0.1 -P3306 -ua
 必须看到 **19 张表**，且行数与旧机一致：
 
 ```bash
-mysql -h127.0.0.1 -P3306 -uaccount_admin -p'<数据库密码>' account_admin -e "
+mysql -h127.0.0.1 -P3306 -uaccount_admin -p'123456' account_admin -e "
 SHOW TABLES;
 SELECT (SELECT COUNT(*) FROM devices) AS devices,
        (SELECT COUNT(*) FROM sims) AS sims,
@@ -168,7 +169,7 @@ python3 server.py --host 0.0.0.0 --port 8000
 
 - **不要** `git add data/`，`data/mysql.json`、`account_admin.sql`、`data/uploads/`、`data-init.zip` 均不得进入 Git
 - **不要**修改 `server.py` 里的 `_VAULT_KEY`，否则旧库 `plain_password` 解密失败，超管看到的明文密码为空
-- **不要**把任何明文密码写进 `.md`、`.py`、`.json` 等会被 Git 跟踪的文件
+- 除本文档约定的 MySQL 连接密码 `123456` 外，不要把其他明文密码写进会被 Git 跟踪的文件
 - **不要**重新初始化空库覆盖导入数据；程序启动时会自动做兼容迁移（新增列/索引）
 - 多台机器各自跑后台连同一个 MySQL 时，注意 `data/uploads/` 是各机本地目录：A 机上传的图片 B 机看不到，需集中上传或挂共享目录
 
