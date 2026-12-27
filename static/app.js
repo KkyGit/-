@@ -345,7 +345,7 @@ function applyNavCollapse() {
     let next = g.nextElementSibling;
     while (next && !next.classList.contains('nav-group')) {
       if (next.classList.contains('nav-item')) {
-        next.classList.toggle('hidden', isCollapsed || next.dataset.denied === '1');
+        next.classList.toggle('nav-folded', isCollapsed || next.dataset.denied === '1');
       }
       next = next.nextElementSibling;
     }
@@ -390,7 +390,10 @@ async function enterApp() {
     }
     g.classList.toggle('hidden', !visible);
   });
+  const navEl = $('#nav');
+  navEl.classList.add('no-anim');
   applyNavCollapse();
+  setTimeout(() => navEl.classList.remove('no-anim'), 60);
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   const dash = can('dashboard') ? await api('dashboard', { silent: true }).catch(() => null) : null;
