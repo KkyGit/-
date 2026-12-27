@@ -84,7 +84,13 @@
               <span>🔔</span><em class="notif-badge hidden" id="notif-badge">0</em>
             </button>
             <div class="notif-panel hidden" id="notif-panel">
-              <div class="notif-head"><b>消息通知</b><button type="button" class="link-btn" id="notif-read-all">全部已读</button></div>
+              <div class="notif-head">
+                <div class="notif-title"><b>消息通知</b><span class="notif-meta" id="notif-meta"></span></div>
+                <div class="notif-actions">
+                  <button type="button" class="link-btn" id="notif-read-all">全部已读</button>
+                  <button type="button" class="link-btn danger" id="notif-clear-read">清空已读</button>
+                </div>
+              </div>
               <div class="notif-list" id="notif-list"></div>
             </div>
           </div>

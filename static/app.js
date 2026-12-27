@@ -243,27 +243,78 @@ function showLogin() {
   closeUserMenu();
   closeNotifPanel();
   $('#notif-badge').classList.add('hidden');
+  $('#notif-meta').textContent = '';
+  notifRows = [];
+  notifHasMore = false;
   $('#notif-list').innerHTML = '';
   $('#app-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
 }
 let notifRows = [];
-async function loadNotifications() {
+let notifHasMore = false;
+function renderNotifList() {
+  $('#notif-list').innerHTML = notifRows.length
+    ? notifRows.map(n =>
+      `<div class="notif-item ${n.is_read ? '' : 'unread'}">
+        <button type="button" class="notif-open" data-notif-open="${n.id}">
+          <div class="notif-item-title">${esc(n.title)}</div>
+          ${n.content ? `<div class="notif-item-body">${esc(n.content)}</div>` : ''}
+          <div class="notif-item-time">${esc(n.created_at)}</div>
+        </button>
+        <button type="button" class="notif-del" data-notif-del="${n.id}" title="删除这条消息">×</button>
+      </div>`).join('')
+      + (notifHasMore ? '<button type="button" class="notif-more" id="notif-more">加载更多</button>' : '')
+    : '<div class="notif-empty">暂无消息通知</div>';
+  $$('#notif-list [data-notif-open]').forEach(b => b.onclick = () => openNotification(+b.dataset.notifOpen));
+  $$('#notif-list [data-notif-del]').forEach(b => b.onclick = () => deleteNotification(+b.dataset.notifDel));
+  const more = $('#notif-more');
+  if (more) more.onclick = loadMoreNotifications;
+}
+function applyNotifMeta(res) {
+  const badge = $('#notif-badge');
+  badge.textContent = res.unread > 99 ? '99+' : String(res.unread || 0);
+  badge.classList.toggle('hidden', !res.unread);
+  $('#notif-meta').textContent = `未读 ${res.unread || 0} · 共 ${res.total || 0}`;
+}
+async function loadNotifications(reset = false) {
   if (!state.user) return;
   try {
     const res = await api('notifications', { silent: true });
-    notifRows = res.rows || [];
-    const badge = $('#notif-badge');
-    badge.textContent = res.unread > 99 ? '99+' : String(res.unread || 0);
-    badge.classList.toggle('hidden', !res.unread);
-    $('#notif-list').innerHTML = notifRows.length ? notifRows.map(n =>
-      `<button type="button" class="notif-item ${n.is_read ? '' : 'unread'}" data-notif="${n.id}">
-        <div class="notif-item-title">${esc(n.title)}</div>
-        ${n.content ? `<div class="notif-item-body">${esc(n.content)}</div>` : ''}
-        <div class="notif-item-time">${esc(n.created_at)}</div>
-      </button>`).join('') : '<div class="notif-empty">暂无消息通知</div>';
-    $$('#notif-list [data-notif]').forEach(b => b.onclick = () => openNotification(+b.dataset.notif));
+    applyNotifMeta(res);
+    const rows = res.rows || [];
+    const panelOpen = !$('#notif-panel').classList.contains('hidden');
+    if (reset || !panelOpen) {
+      notifRows = rows;
+      notifHasMore = !!res.has_more;
+    } else {
+      const maxId = notifRows.length ? Math.max(...notifRows.map(x => x.id)) : 0;
+      const fresh = rows.filter(x => x.id > maxId);
+      if (fresh.length) notifRows = [...fresh, ...notifRows];
+      if (!notifRows.length) notifHasMore = !!res.has_more;
+    }
+    renderNotifList();
   } catch (e) {}
+}
+async function loadMoreNotifications() {
+  const btn = $('#notif-more');
+  if (!btn || btn.disabled || !notifRows.length) return;
+  const before = Math.min(...notifRows.map(x => x.id));
+  await withBusy(btn, '加载中…', async () => {
+    const res = await api(`notifications?limit=20&before=${before}`, { silent: true });
+    applyNotifMeta(res);
+    const seen = new Set(notifRows.map(x => x.id));
+    notifRows = notifRows.concat((res.rows || []).filter(x => !seen.has(x.id)));
+    notifHasMore = !!res.has_more;
+    renderNotifList();
+  });
+}
+async function deleteNotification(id) {
+  try {
+    await api(`notifications/${id}`, { method: 'DELETE' });
+    notifRows = notifRows.filter(x => x.id !== id);
+    toast('消息已删除', 'ok');
+    await loadNotifications();
+  } catch (ex) { toast(ex.message, 'err'); }
 }
 async function openNotification(id) {
   closeNotifPanel();
@@ -284,12 +335,19 @@ $('#notif-btn').addEventListener('click', (e) => {
   e.stopPropagation();
   closeUserMenu();
   if ($('#notif-panel').classList.toggle('hidden')) return;
-  loadNotifications();
+  loadNotifications(true);
 });
 $('#notif-read-all').addEventListener('click', async () => {
   try {
     await api('notifications/read-all', { method: 'POST' });
-    toast('已全部标为已读', 'ok'); loadNotifications();
+    toast('已全部标为已读', 'ok'); loadNotifications(true);
+  } catch (ex) { toast(ex.message, 'err'); }
+});
+$('#notif-clear-read').addEventListener('click', async () => {
+  try {
+    const res = await api('notifications/clear-read', { method: 'DELETE' });
+    toast(`已清空 ${res.deleted || 0} 条已读消息`, 'ok');
+    loadNotifications(true);
   } catch (ex) { toast(ex.message, 'err'); }
 });
 $('#avatar-btn').addEventListener('click', (e) => {

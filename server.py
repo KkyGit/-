@@ -1030,7 +1030,7 @@ class Handler(BaseHTTPRequestHandler):
         if root == "trash":
             return self.trash_api(conn, method, admin, sub, sub2, q)
         if root == "notifications":
-            return self.notifications_api(conn, method, admin, sub)
+            return self.notifications_api(conn, method, admin, sub, q)
         if root == "departments":
             # 部门树已并入「人员管理」页面，人员管理权限同样可读写部门树
             levels = ("view", "edit") if method == "GET" else ("edit",)
@@ -2249,15 +2249,30 @@ class Handler(BaseHTTPRequestHandler):
                                "exists": bool(rows), "count": len(rows)})
 
     # ---------- 铃铛消息通知 ----------
-    def notifications_api(self, conn, method, admin, sub):
+    def notifications_api(self, conn, method, admin, sub, q):
         user = admin["username"]
         if method == "GET" and not sub:
-            rows = [dict(r) for r in conn.execute(
-                "SELECT id, ntype, title, content, report_id, is_read, created_at FROM notifications "
-                "WHERE recipient=? ORDER BY id DESC LIMIT 50", (user,)).fetchall()]
+            try:
+                limit = max(1, min(int(q.get("limit", 20)), 100))
+                before = int(q.get("before") or 0)
+            except (TypeError, ValueError):
+                raise APIError(400, "参数不合法")
+            sql = ("SELECT id, ntype, title, content, report_id, is_read, created_at FROM notifications "
+                   "WHERE recipient=?")
+            args = [user]
+            if before > 0:
+                sql += " AND id<?"
+                args.append(before)
+            rows = [dict(r) for r in conn.execute(sql + " ORDER BY id DESC LIMIT ?", args + [limit]).fetchall()]
+            cursor = rows[-1]["id"] if rows else (before if before > 0 else 0)
+            has_more = conn.execute(
+                "SELECT 1 FROM notifications WHERE recipient=? AND id<? LIMIT 1", (user, cursor)).fetchone() is not None
+            total = conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE recipient=?", (user,)).fetchone()[0]
             unread = conn.execute(
                 "SELECT COUNT(*) FROM notifications WHERE recipient=? AND is_read=0", (user,)).fetchone()[0]
-            return self.send_json({"ok": True, "rows": rows, "unread": unread})
+            return self.send_json({"ok": True, "rows": rows, "unread": unread,
+                                   "total": total, "has_more": has_more})
         if method == "POST" and sub == "read":
             body = self.read_json()
             nid = int(body.get("id") or 0)
@@ -2268,6 +2283,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if method == "POST" and sub == "read-all":
             conn.execute("UPDATE notifications SET is_read=1 WHERE recipient=?", (user,))
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "DELETE" and sub == "clear-read":
+            cur = conn.execute("DELETE FROM notifications WHERE recipient=? AND is_read=1", (user,))
+            conn.commit()
+            return self.send_json({"ok": True, "deleted": cur.rowcount})
+        if method == "DELETE" and sub:
+            try:
+                nid = int(sub)
+            except ValueError:
+                raise APIError(400, "参数不合法")
+            cur = conn.execute("DELETE FROM notifications WHERE id=? AND recipient=?", (nid, user))
+            if not cur.rowcount:
+                raise APIError(404, "消息不存在或已删除")
             conn.commit()
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
