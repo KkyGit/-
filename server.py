@@ -583,6 +583,17 @@ def init_schema(conn):
         sort_order INTEGER NOT NULL DEFAULT 0,
         created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS group_daily_targets (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        dept_id INTEGER NOT NULL,
+        target_date VARCHAR(16) NOT NULL,
+        target_count INTEGER NOT NULL DEFAULT 0,
+        set_by VARCHAR(191) NOT NULL DEFAULT '',
+        set_by_name VARCHAR(191) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL,
+        UNIQUE(dept_id, target_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS options (
         id INTEGER PRIMARY KEY AUTO_INCREMENT,
         category VARCHAR(191) NOT NULL, value VARCHAR(191) NOT NULL,
@@ -960,7 +971,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api(db(), method, path, q)
         if method != "GET":
             raise APIError(405, "方法不允许")
-        rel = path.lstrip("/") or "index.html"
+        rel = "screen.html" if path == "/screen" else (path.lstrip("/") or "index.html")
         target = (STATIC / rel).resolve()
         if not str(target).startswith(str(STATIC.resolve())) or not target.is_file():
             target = STATIC / "index.html"
@@ -993,6 +1004,12 @@ class Handler(BaseHTTPRequestHandler):
                                    "defaults": {"admin": DEFAULT_ADMIN}, "perm_names": PERM_NAMES})
         if root == "nav-counts" and method == "GET":
             return self.send_json({"ok": True, "counts": self.nav_counts(conn)})
+        if root == "screen":
+            if method == "GET" and not sub:
+                return self.send_json(self.screen_data(conn, admin))
+            if method == "POST" and sub == "target":
+                return self.set_screen_target(conn, admin)
+            raise APIError(405, "方法不允许")
         if root == "options":
             if method == "GET":
                 return self.send_json({"ok": True, "options": self.get_options(conn)})
@@ -1730,6 +1747,79 @@ class Handler(BaseHTTPRequestHandler):
             "sims": conn.execute("SELECT COUNT(*) FROM sims WHERE deleted_at IS NULL").fetchone()[0],
             "wechats": conn.execute("SELECT COUNT(*) FROM wechats WHERE deleted_at IS NULL").fetchone()[0],
         }
+
+    # ---------- 目标大屏 ----------
+    def screen_data(self, conn, admin):
+        today = datetime.now().strftime("%Y-%m-%d")
+        accounts = {r["employee_id"]: r["username"] for r in conn.execute(
+            "SELECT employee_id, username FROM admins WHERE employee_id IS NOT NULL")}
+        scores = {r[0]: r[1] for r in conn.execute(
+            """SELECT a.employee_id, COUNT(*) FROM reports r
+               JOIN admins a ON a.username=r.username
+               WHERE r.deleted_at IS NULL AND r.review_status='approved'
+                 AND SUBSTR(r.reviewed_at,1,10)=?
+               GROUP BY a.employee_id""", (today,))}
+        targets = {r[0]: r[1] for r in conn.execute(
+            "SELECT dept_id, target_count FROM group_daily_targets WHERE target_date=?", (today,))}
+        my_emp = conn.execute("SELECT dept_id, role_in_dept FROM employees WHERE id=?",
+                              (admin.get("employee_id"),)).fetchone() if admin.get("employee_id") else None
+        groups = []
+        for d in conn.execute(
+                "SELECT id, name FROM departments WHERE level='小组' AND status='启用' ORDER BY sort_order, id").fetchall():
+            did = d["id"]
+            emps = conn.execute(
+                "SELECT id, name, role_in_dept FROM employees WHERE dept_id=? AND status='在职' ORDER BY id",
+                (did,)).fetchall()
+            leader = next((e for e in emps if e["role_in_dept"] == "组长"), None)
+            members = [{"employee_id": e["id"], "name": e["name"],
+                        "role_in_dept": e["role_in_dept"] or "组员",
+                        "username": accounts.get(e["id"], ""),
+                        "completed": scores.get(e["id"], 0)} for e in emps]
+            is_leader = bool(my_emp and my_emp["dept_id"] == did and my_emp["role_in_dept"] == "组长")
+            groups.append({
+                "dept_id": did, "name": d["name"],
+                "leader_name": leader["name"] if leader else "",
+                "leader_username": accounts.get(leader["id"], "") if leader else "",
+                "target": targets.get(did, 0), "target_set": did in targets,
+                "completed": sum(m["completed"] for m in members),
+                "members": members,
+                "can_edit_target": bool(admin["is_super"] or is_leader),
+            })
+        total_target = sum(g["target"] for g in groups)
+        total_completed = sum(g["completed"] for g in groups)
+        return {"ok": True, "date": today, "groups": groups,
+                "total_target": total_target, "total_completed": total_completed,
+                "rate": round(total_completed / total_target * 100, 1) if total_target else 0,
+                "user": {"username": admin["username"], "name": admin.get("employee_name", ""),
+                         "is_super": admin["is_super"]}}
+
+    def set_screen_target(self, conn, admin):
+        body = self.read_json()
+        try:
+            did = int(body.get("dept_id") or 0)
+            target = int(body.get("target_count") or 0)
+        except (TypeError, ValueError):
+            raise APIError(400, "参数不合法")
+        if not did or target < 0 or target > 1000000:
+            raise APIError(400, "目标数需为 0 ~ 1000000 的整数")
+        dept = conn.execute("SELECT id, name, level FROM departments WHERE id=?", (did,)).fetchone()
+        if not dept or dept["level"] != "小组":
+            raise APIError(400, "只能设置小组的今日目标")
+        if not admin["is_super"]:
+            emp = conn.execute("SELECT dept_id, role_in_dept FROM employees WHERE id=?",
+                               (admin.get("employee_id"),)).fetchone() if admin.get("employee_id") else None
+            if not emp or emp["dept_id"] != did or emp["role_in_dept"] != "组长":
+                raise APIError(403, "只有本组组长或超级管理员可以设置今日目标")
+        today = datetime.now().strftime("%Y-%m-%d")
+        who = admin.get("employee_name") or admin["username"]
+        conn.execute(
+            """REPLACE INTO group_daily_targets(dept_id,target_date,target_count,set_by,set_by_name,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (did, today, target, admin["username"], who, now(), now()))
+        audit(conn, admin["username"], "设置今日目标", "目标大屏", did,
+              "%s · 目标 %s" % (dept["name"], target))
+        conn.commit()
+        return self.send_json({"ok": True})
 
     # ---------- generic entity CRUD ----------
     CONFIG = {

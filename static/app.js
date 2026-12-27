@@ -424,7 +424,8 @@ async function enterApp() {
   $('#role-tag').classList.toggle('readonly', !canAnyEdit());
   $$('.nav-item').forEach(a => {
     const v = a.dataset.view;
-    const show = v === 'trash' ? !!state.user.is_super
+    const show = v === 'screen' ? true
+      : v === 'trash' ? !!state.user.is_super
       : can(v) && !((v === 'review' || v === 'leads') && !state.user.is_super);
     a.dataset.denied = show ? '' : '1';
     a.classList.toggle('hidden', !show);

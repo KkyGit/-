@@ -1,0 +1,123 @@
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const TOKEN_KEY = 'account_admin_token';
+const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } };
+let toastTimer = null;
+function toast(msg, err = false) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.toggle('err', !!err);
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3000);
+}
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(getToken() ? { 'Authorization': 'Bearer ' + getToken() } : {}), ...(opts.headers || {}) };
+  const res = await fetch('/api/' + path, { ...opts, headers });
+  let data;
+  try { data = await res.json(); } catch (e) { throw new Error('服务器返回异常，请刷新重试'); }
+  if (!res.ok || data.ok === false) {
+    const err = new Error(data.error || ('请求失败（' + res.status + '）'));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+let lastScores = {};
+let editingGroup = null;
+function render(data) {
+  $('#board').style.display = '';
+  $('#need-login').style.display = 'none';
+  $('#today').textContent = data.date + ' · ' + '日一二三四五六'[new Date().getDay()].replace(/^/, '星期');
+  $('#sum-target').textContent = data.total_target;
+  $('#sum-done').textContent = data.total_completed;
+  $('#sum-rate').innerHTML = data.rate + '<small>%</small>';
+  const bumps = [];
+  const nextScores = {};
+  $('#groups').innerHTML = (data.groups || []).map(g => {
+    const pct = g.target > 0 ? Math.min(100, g.completed / g.target * 100) : 0;
+    return `<div class="group">
+      <div class="g-head">
+        <div class="g-name">${esc(g.name)}</div>
+        <div class="g-leader">组长：${esc(g.leader_name || '未设置')}</div>
+      </div>
+      <div class="g-metrics">
+        <div class="metric target">今日目标<b>${g.target_set ? g.target : '未设置'}</b></div>
+        <div class="metric done">本组完成<b>${g.completed}</b></div>
+        <div class="metric rate">达成率<b>${g.target > 0 ? pct.toFixed(0) + '%' : '—'}</b></div>
+        ${g.can_edit_target ? `<button type="button" class="edit-btn" data-set="${g.dept_id}">设置目标</button>` : ''}
+      </div>
+      <div class="bar"><div class="bar-fill" style="width:${pct.toFixed(1)}%"></div></div>
+      <div class="members">${g.members.map(m => {
+        const prev = lastScores[m.employee_id];
+        const bumped = prev != null && m.completed > prev;
+        if (bumped) bumps.push(m.employee_id);
+        nextScores[m.employee_id] = m.completed;
+        return `<div class="member ${m.role_in_dept === '组长' ? 'leader-row' : ''}">
+          <div class="m-left"><span class="m-name">${esc(m.name)}</span><span class="role ${m.role_in_dept === '组长' ? 'lead' : ''}">${esc(m.role_in_dept)}</span></div>
+          <div class="m-score ${bumped ? 'bump' : ''}" data-score="${m.employee_id}">${m.completed}</div>
+        </div>`;
+      }).join('')}</div>
+    </div>`;
+  }).join('');
+  lastScores = nextScores;
+  $$('#groups [data-set]').forEach(b => b.onclick = () => {
+    const g = data.groups.find(x => String(x.dept_id) === b.dataset.set);
+    if (g) openTarget(g);
+  });
+  if (bumps.length) setTimeout(() => {
+    bumps.forEach(id => { const el = $('[data-score="' + id + '"]'); if (el) el.classList.remove('bump'); });
+  }, 1000);
+  $('#updated').textContent = '最近更新 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+function $$(s) { return Array.from(document.querySelectorAll(s)); }
+async function load() {
+  try {
+    const data = await api('screen');
+    render(data);
+  } catch (e) {
+    if (e.status === 401) {
+      $('#board').style.display = 'none';
+      $('#need-login').style.display = '';
+    } else if (!$('#board').style.display) {
+      toast(e.message, true);
+    }
+  }
+}
+function openTarget(g) {
+  editingGroup = g;
+  $('#dlg-title').textContent = g.name + ' · 设置今日目标';
+  $('#dlg-desc').textContent = '设置人：' + (g.can_edit_target ? '本组组长 / 超级管理员' : '仅组长可设置') + '，目标仅对今天生效，每日自动归零。';
+  $('#dlg-input').value = g.target_set ? g.target : '';
+  $('#mask').classList.remove('hidden');
+  setTimeout(() => $('#dlg-input').focus(), 30);
+}
+function closeTarget() { $('#mask').classList.add('hidden'); editingGroup = null; }
+$('#dlg-cancel').onclick = closeTarget;
+$('#mask').addEventListener('click', (e) => { if (e.target === $('#mask')) closeTarget(); });
+$('#dlg-save').onclick = async () => {
+  if (!editingGroup) return;
+  const v = Number($('#dlg-input').value);
+  if (!Number.isInteger(v) || v < 0 || v > 1000000) return toast('请输入 0 ~ 1000000 的整数', true);
+  const btn = $('#dlg-save');
+  btn.disabled = true;
+  try {
+    await api('screen/target', { method: 'POST', body: JSON.stringify({ dept_id: editingGroup.dept_id, target_count: v }) });
+    closeTarget();
+    toast('今日目标已保存', false);
+    load();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+};
+$('#dlg-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#dlg-save').click(); });
+$('#fullscreen').onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else document.documentElement.requestFullscreen().catch(() => toast('当前浏览器不支持全屏', true));
+};
+function tickClock() {
+  $('#clock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+tickClock();
+setInterval(tickClock, 1000);
+load();
+setInterval(load, 10000);
