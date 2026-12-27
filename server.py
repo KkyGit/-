@@ -869,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
         is_super = bool(role and role["code"] == "super_admin")
         org = conn.execute("SELECT name FROM org_units WHERE id=?",
                            (row["org_id"],)).fetchone() if row["org_id"] else None
-        emp = conn.execute("SELECT name FROM employees WHERE id=?",
+        emp = conn.execute("SELECT name, role_in_dept FROM employees WHERE id=?",
                            (row["employee_id"],)).fetchone() if row["employee_id"] else None
         perms = {k: "edit" for k in PERM_KEYS} if is_super else self.resolve_permissions(conn, row)
         info = {
@@ -878,6 +878,7 @@ class Handler(BaseHTTPRequestHandler):
             "role_name": role["name"] if role else "未分配角色",
             "org_id": row["org_id"], "org_name": org["name"] if org else "未分配组织",
             "employee_id": row["employee_id"], "employee_name": emp["name"] if emp else "",
+            "is_group_leader": bool(emp and emp["role_in_dept"] == "组长"),
             "permissions": perms,
             "is_super": is_super,
         }

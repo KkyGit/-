@@ -424,7 +424,8 @@ async function enterApp() {
   $('#role-tag').classList.toggle('readonly', !canAnyEdit());
   $$('.nav-item').forEach(a => {
     const v = a.dataset.view;
-    const show = v === 'screen' || v === 'screen-manage' ? true
+    const show = v === 'screen' ? true
+      : v === 'screen-manage' ? !!(state.user.is_super || state.user.is_group_leader)
       : v === 'trash' ? !!state.user.is_super
       : can(v) && !((v === 'review' || v === 'leads') && !state.user.is_super);
     a.dataset.denied = show ? '' : '1';
@@ -516,18 +517,17 @@ async function renderScreenManage(root) {
   root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
   let d;
   try { d = await api('screen'); } catch (e) { return; }
-  const groups = d.groups || [];
-  root.innerHTML = `<div class="card"><div class="card-head"><h3>今日目标设置（${esc(d.date)}）</h3><small>仅本组组长或超级管理员可设置，每日自动归零</small></div>
+  const groups = (d.groups || []).filter(g => g.can_edit_target);
+  root.innerHTML = `<div class="card"><div class="card-head"><h3>今日目标设置（${esc(d.date)}）</h3><small>仅显示你负责的小组 · 每日自动归零</small></div>
     <div class="card-body"><div class="form-grid">${groups.map(g => `
       <div class="card" style="padding:16px">
         <div style="font-weight:700;font-size:15px;margin-bottom:6px">${esc(g.name)} <span class="badge b-info">组长：${esc(g.leader_name || '未设置')}</span></div>
         <div class="muted" style="font-size:12px;margin-bottom:12px">今日已完成 ${g.completed} · ${g.target_set ? '已设目标 ' + g.target : '尚未设置目标'}</div>
         <div style="display:flex;gap:8px;align-items:center">
-          <input type="number" min="0" max="1000000" step="1" data-target="${g.dept_id}" value="${g.target_set ? g.target : ''}" placeholder="今日目标数" ${g.can_edit_target ? '' : 'disabled'} style="max-width:180px">
-          <button type="button" class="btn btn-primary" data-save-target="${g.dept_id}" ${g.can_edit_target ? '' : 'disabled'}>保存</button>
+          <input type="number" min="0" max="1000000" step="1" data-target="${g.dept_id}" value="${g.target_set ? g.target : ''}" placeholder="今日目标数" style="max-width:180px">
+          <button type="button" class="btn btn-primary" data-save-target="${g.dept_id}">保存</button>
         </div>
-        ${g.can_edit_target ? '' : '<div class="muted" style="font-size:12px;margin-top:8px">只有本组组长或超管可修改</div>'}
-      </div>`).join('')}</div></div></div>`;
+      </div>`).join('') || '<div class="empty">你不是任何小组的组长，无需设置目标</div>'}</div></div></div>`;
   $$('[data-save-target]', root).forEach(b => b.onclick = async () => {
     const did = +b.dataset.saveTarget;
     const inp = $(`[data-target="${did}"]`, root);
