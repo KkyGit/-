@@ -482,6 +482,10 @@ function renderView(name) {
       && (a.dataset.view === 'trash' ? !!state.user?.is_super : can(a.dataset.view)));
     const first = firstNav ? firstNav.dataset.view : Object.keys(VIEW_TITLES).find(k => can(k));
     if (!first) {
+      state.view = '';
+      $('#page-title').textContent = '暂无权限';
+      $('#page-sub').textContent = '请联系超级管理员分配菜单权限';
+      $$('.nav-item').forEach(a => a.classList.remove('active'));
       $('#view-root').innerHTML = '<div class="card"><div class="empty">当前账号未分配任何菜单权限，请联系超级管理员。</div></div>';
       return;
     }
