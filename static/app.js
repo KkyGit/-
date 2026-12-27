@@ -20,6 +20,7 @@ const PERM_NAMES = {
 };
 const state = { user: null, options: {}, view: 'dashboard', tableState: {}, revealed: new Set() };
 const TOKEN_KEY = 'account_admin_token';
+const NAV_GROUP_KEY = 'account_admin_nav_groups';
 const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } };
 const setToken = (v) => { try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch (e) {} };
 
@@ -333,8 +334,34 @@ function openChangePasswordModal() {
     });
   };
 }
+function collapsedNavGroups() {
+  try { return JSON.parse(localStorage.getItem(NAV_GROUP_KEY) || '[]'); } catch (e) { return []; }
+}
+function applyNavCollapse() {
+  const collapsed = collapsedNavGroups();
+  $$('.nav-group').forEach(g => {
+    const isCollapsed = collapsed.includes(g.dataset.group);
+    g.classList.toggle('collapsed', isCollapsed);
+    let next = g.nextElementSibling;
+    while (next && !next.classList.contains('nav-group')) {
+      if (next.classList.contains('nav-item')) {
+        next.classList.toggle('hidden', isCollapsed || next.dataset.denied === '1');
+      }
+      next = next.nextElementSibling;
+    }
+  });
+}
 $('#mobile-menu').addEventListener('click', () => $('.sidebar').classList.toggle('open'));
 $('#nav').addEventListener('click', (e) => {
+  const g = e.target.closest('.nav-group');
+  if (g) {
+    const name = g.dataset.group;
+    const cur = collapsedNavGroups();
+    const next = cur.includes(name) ? cur.filter(x => x !== name) : [...cur, name];
+    try { localStorage.setItem(NAV_GROUP_KEY, JSON.stringify(next)); } catch (err) {}
+    applyNavCollapse();
+    return;
+  }
   const a = e.target.closest('.nav-item');
   if (a) $('.sidebar').classList.remove('open');
 });
@@ -352,16 +379,18 @@ async function enterApp() {
     const v = a.dataset.view;
     const show = v === 'trash' ? !!state.user.is_super
       : can(v) && !((v === 'review' || v === 'leads') && !state.user.is_super);
+    a.dataset.denied = show ? '' : '1';
     a.classList.toggle('hidden', !show);
   });
   $$('.nav-group').forEach(g => {
     let next = g.nextElementSibling, visible = false;
     while (next && !next.classList.contains('nav-group')) {
-      if (next.classList.contains('nav-item') && !next.classList.contains('hidden')) visible = true;
+      if (next.classList.contains('nav-item') && next.dataset.denied !== '1') visible = true;
       next = next.nextElementSibling;
     }
     g.classList.toggle('hidden', !visible);
   });
+  applyNavCollapse();
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   const dash = can('dashboard') ? await api('dashboard', { silent: true }).catch(() => null) : null;
