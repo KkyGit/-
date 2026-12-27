@@ -27,7 +27,6 @@ let lastScores = {};
 let editingGroup = null;
 function render(data) {
   $('#board').style.display = '';
-  $('#need-login').style.display = 'none';
   $('#today').textContent = data.date + ' · ' + '日一二三四五六'[new Date().getDay()].replace(/^/, '星期');
   $('#sum-target').textContent = data.total_target;
   $('#sum-done').textContent = data.total_completed;
@@ -73,15 +72,12 @@ function render(data) {
 function $$(s) { return Array.from(document.querySelectorAll(s)); }
 async function load() {
   try {
-    const data = await api('screen');
+    const data = getToken()
+      ? await api('screen').catch(() => api('screen/public'))
+      : await api('screen/public');
     render(data);
   } catch (e) {
-    if (e.status === 401) {
-      $('#board').style.display = 'none';
-      $('#need-login').style.display = '';
-    } else if (!$('#board').style.display) {
-      toast(e.message, true);
-    }
+    if (!$('#board').style.display) toast(e.message, true);
   }
 }
 function openTarget(g) {

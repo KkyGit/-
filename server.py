@@ -997,6 +997,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True}, extra_headers={
                 "Set-Cookie": "session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
 
+        if root == "screen" and sub == "public" and method == "GET":
+            return self.send_json(self.screen_data(conn, {
+                "username": "", "employee_id": None, "employee_name": "", "is_super": False}))
+
         admin = self.require_admin(conn)
 
         if root == "bootstrap" and method == "GET":
