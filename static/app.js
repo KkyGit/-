@@ -477,7 +477,10 @@ window.addEventListener('hashchange', () => {
 /* ---------------- router ---------------- */
 function renderView(name) {
   if (!VIEW_TITLES[name] || (name === 'trash' ? !state.user?.is_super : !can(name))) {
-    const first = Object.keys(VIEW_TITLES).find(k => can(k));
+    const firstNav = $$('.nav-item').find(a => a.dataset.view && VIEW_TITLES[a.dataset.view]
+      && !a.classList.contains('hidden')
+      && (a.dataset.view === 'trash' ? !!state.user?.is_super : can(a.dataset.view)));
+    const first = firstNav ? firstNav.dataset.view : Object.keys(VIEW_TITLES).find(k => can(k));
     if (!first) {
       $('#view-root').innerHTML = '<div class="card"><div class="empty">当前账号未分配任何菜单权限，请联系超级管理员。</div></div>';
       return;
