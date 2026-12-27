@@ -2,7 +2,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VIEW_TITLES = {
-  devices: ['设备账号', '双卡槽设备与抖音账号'],
+  'screen-manage': ['目标设置', '设置各小组今日目标'], devices: ['设备账号', '双卡槽设备与抖音账号'],
   sims: ['手机卡', 'SIM 卡与使用状态'], wechats: ['微信号', '微信账号登记'],
   notes: ['备注日志', '设备与卡务动态'], cancelled: ['注销卡', '已注销号码'],
   reports: ['客资上报', '单据截图与凭证上传'], review: ['客资列表', '全部客资上报审核'],
@@ -424,7 +424,7 @@ async function enterApp() {
   $('#role-tag').classList.toggle('readonly', !canAnyEdit());
   $$('.nav-item').forEach(a => {
     const v = a.dataset.view;
-    const show = v === 'screen' ? true
+    const show = v === 'screen' || v === 'screen-manage' ? true
       : v === 'trash' ? !!state.user.is_super
       : can(v) && !((v === 'review' || v === 'leads') && !state.user.is_super);
     a.dataset.denied = show ? '' : '1';
@@ -477,7 +477,8 @@ window.addEventListener('hashchange', () => {
 
 /* ---------------- router ---------------- */
 function renderView(name) {
-  if (!VIEW_TITLES[name] || (name === 'trash' ? !state.user?.is_super : !can(name))) {
+  if (!VIEW_TITLES[name] || (name === 'screen-manage' ? !state.user
+    : name === 'trash' ? !state.user?.is_super : !can(name))) {
     const firstNav = $$('.nav-item').find(a => a.dataset.view && VIEW_TITLES[a.dataset.view]
       && !a.classList.contains('hidden')
       && (a.dataset.view === 'trash' ? !!state.user?.is_super : can(a.dataset.view)));
@@ -501,13 +502,43 @@ function renderView(name) {
   root.innerHTML = '';
   closePopover();
   const fn = {
-    devices: renderDevices, sims: renderSims,
+    'screen-manage': renderScreenManage, devices: renderDevices, sims: renderSims,
     wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
     reports: renderReports, review: renderReview, leads: renderLeads, lookup: renderLookup,
     employees: renderEmployees, options: renderOptions, logs: renderLogs, users: renderUsers,
     trash: renderTrash,
   }[name];
   fn(root);
+}
+
+/* ---------------- screen target management ---------------- */
+async function renderScreenManage(root) {
+  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
+  let d;
+  try { d = await api('screen'); } catch (e) { return; }
+  const groups = d.groups || [];
+  root.innerHTML = `<div class="card"><div class="card-head"><h3>今日目标设置（${esc(d.date)}）</h3><small>仅本组组长或超级管理员可设置，每日自动归零</small></div>
+    <div class="card-body"><div class="form-grid">${groups.map(g => `
+      <div class="card" style="padding:16px">
+        <div style="font-weight:700;font-size:15px;margin-bottom:6px">${esc(g.name)} <span class="badge b-info">组长：${esc(g.leader_name || '未设置')}</span></div>
+        <div class="muted" style="font-size:12px;margin-bottom:12px">今日已完成 ${g.completed} · ${g.target_set ? '已设目标 ' + g.target : '尚未设置目标'}</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input type="number" min="0" max="1000000" step="1" data-target="${g.dept_id}" value="${g.target_set ? g.target : ''}" placeholder="今日目标数" ${g.can_edit_target ? '' : 'disabled'} style="max-width:180px">
+          <button type="button" class="btn btn-primary" data-save-target="${g.dept_id}" ${g.can_edit_target ? '' : 'disabled'}>保存</button>
+        </div>
+        ${g.can_edit_target ? '' : '<div class="muted" style="font-size:12px;margin-top:8px">只有本组组长或超管可修改</div>'}
+      </div>`).join('')}</div></div></div>`;
+  $$('[data-save-target]', root).forEach(b => b.onclick = async () => {
+    const did = +b.dataset.saveTarget;
+    const inp = $(`[data-target="${did}"]`, root);
+    const v = Number(inp.value);
+    if (!Number.isInteger(v) || v < 0 || v > 1000000) return toast('目标数需为 0 ~ 1000000 的整数', 'err');
+    await withBusy(b, '保存中…', async () => {
+      await api('screen/target', { method: 'POST', body: JSON.stringify({ dept_id: did, target_count: v }) });
+      toast('今日目标已保存', 'ok');
+      renderScreenManage(root);
+    });
+  });
 }
 
 /* ---------------- shared table helpers ---------------- */

@@ -1,7 +1,5 @@
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const TOKEN_KEY = 'account_admin_token';
-const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } };
 let toastTimer = null;
 function toast(msg, err = false) {
   const el = $('#toast');
@@ -12,7 +10,7 @@ function toast(msg, err = false) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3000);
 }
 async function api(path, opts = {}) {
-  const headers = { 'Content-Type': 'application/json', ...(getToken() ? { 'Authorization': 'Bearer ' + getToken() } : {}), ...(opts.headers || {}) };
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   const res = await fetch('/api/' + path, { ...opts, headers });
   let data;
   try { data = await res.json(); } catch (e) { throw new Error('服务器返回异常，请刷新重试'); }
@@ -72,9 +70,7 @@ function render(data) {
 function $$(s) { return Array.from(document.querySelectorAll(s)); }
 async function load() {
   try {
-    const data = getToken()
-      ? await api('screen').catch(() => api('screen/public'))
-      : await api('screen/public');
+    const data = await api('screen/public');
     render(data);
   } catch (e) {
     if (!$('#board').style.display) toast(e.message, true);
