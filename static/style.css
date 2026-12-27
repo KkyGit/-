@@ -21,8 +21,6 @@ code { background: #eef2ff; color: #3730a3; padding: 2px 6px; border-radius: 4px
 .login-card { width: 100%; max-width: 410px; background: #fff; border-radius: 16px; padding: 36px 36px 36px; box-shadow: 0 24px 60px rgba(0,0,0,.28); }
 .login-brand { display: flex; align-items: center; justify-content: center; gap: 14px; margin-bottom: 28px; }
 .login-brand h1 { margin: 0; font-size: 20px; letter-spacing: .5px; }
-.login-card .field > span { text-align: center; }
-.login-card .login-error { text-align: center; }
 .brand-mark { width: 42px; height: 42px; flex: 0 0 42px; border-radius: 11px; background: linear-gradient(135deg, #3b82f6, #1d4ed8); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 700; box-shadow: 0 4px 12px rgba(37,99,235,.35); }
 .field { display: flex; flex-direction: column; gap: 7px; margin-bottom: 18px; }
 .field > span { font-size: 13px; font-weight: 600; color: #334155; }
