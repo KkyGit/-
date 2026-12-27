@@ -123,25 +123,12 @@ textarea.long-text { min-height: 96px; line-height: 1.55; }
 .link-btn:disabled:hover { text-decoration: none; }
 .badge-static.readonly { opacity: .45; filter: grayscale(1); cursor: not-allowed; }
 
-/* cards & stats */
+/* cards */
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
 .card-head { padding: 15px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .card-head h3 { margin: 0; font-size: 14.5px; }
 .card-head small { color: var(--muted); font-size: 12px; font-weight: 400; }
 .card-body { padding: 18px; }
-.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 18px; }
-.stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 17px 18px; box-shadow: var(--shadow); position: relative; overflow: hidden; }
-.stat-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--accent, var(--primary)); }
-.stat-label { color: var(--muted); font-size: 12.5px; }
-.stat-value { font-size: 29px; font-weight: 750; margin-top: 6px; letter-spacing: -.5px; color: var(--text); }
-.stat-foot { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
-.dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; margin-bottom: 16px; }
-.dist-row { display: grid; grid-template-columns: 86px 1fr 46px; align-items: center; gap: 10px; margin: 9px 0; cursor: pointer; }
-.dist-row:hover .dist-name { color: var(--primary); }
-.dist-name { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dist-bar { height: 9px; background: #eef2f7; border-radius: 6px; overflow: hidden; }
-.dist-fill { height: 100%; border-radius: 6px; background: var(--primary); transition: width .3s; }
-.dist-num { text-align: right; font-size: 12px; font-weight: 600; color: var(--muted); }
 
 /* toolbar & table */
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 14px 16px; border-bottom: 1px solid var(--border); }

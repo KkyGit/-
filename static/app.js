@@ -2,7 +2,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VIEW_TITLES = {
-  dashboard: ['仪表盘', '数据总览'], devices: ['设备账号', '双卡槽设备与抖音账号'],
+  devices: ['设备账号', '双卡槽设备与抖音账号'],
   sims: ['手机卡', 'SIM 卡与使用状态'], wechats: ['微信号', '微信账号登记'],
   notes: ['备注日志', '设备与卡务动态'], cancelled: ['注销卡', '已注销号码'],
   reports: ['客资上报', '单据截图与凭证上传'], review: ['客资列表', '全部客资上报审核'],
@@ -13,12 +13,12 @@ const VIEW_TITLES = {
   trash: ['回收站', '已删除业务台账，可恢复或彻底删除'],
 };
 const PERM_NAMES = {
-  dashboard: '仪表盘', devices: '设备账号', sims: '手机卡', wechats: '微信号',
+  devices: '设备账号', sims: '手机卡', wechats: '微信号',
   notes: '备注日志', cancelled: '注销卡', options: '选项字典',
   reports: '客资上报', review: '客资列表', leads: '客资信息', lookup: '客资查询',
   employees: '人员管理', logs: '操作日志', users: '账号管理', trash: '回收站',
 };
-const state = { user: null, options: {}, view: 'dashboard', tableState: {}, revealed: new Set() };
+const state = { user: null, options: {}, view: '', tableState: {}, revealed: new Set() };
 const TOKEN_KEY = 'account_admin_token';
 const NAV_GROUP_KEY = 'account_admin_nav_groups';
 const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } };
@@ -178,17 +178,6 @@ function leadDetailModal(row) {
       ${item('录入人 / 时间', (row.created_by || '—') + ' · ' + (row.created_at || '—'), true)}
     </div></div>
     <div class="modal-foot"><button class="btn btn-outline" data-close>关闭</button></div>`, 'wide');
-}
-function barColor(label) {
-  if (/^正常$|^使用中$/.test(label)) return '#16a34a';
-  if (/封禁|禁言三年/.test(label)) return '#dc2626';
-  if (/禁言/.test(label)) return '#f59e0b';
-  if (/注销/.test(label)) return '#8b5cf6';
-  if (/闲置|无号|无卡|^无$/.test(label)) return '#94a3b8';
-  if (label === '联通') return '#2563eb';
-  if (label === '移动') return '#0ea5e9';
-  if (label === '电信') return '#f97316';
-  return '#2563eb';
 }
 function ts(t) { return esc(t || ''); }
 function optList(cat) { return state.options[cat] || []; }
@@ -454,17 +443,17 @@ async function enterApp() {
   setTimeout(() => navEl.classList.remove('no-anim'), 60);
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
-  const dash = can('dashboard') ? await api('dashboard', { silent: true }).catch(() => null) : null;
-  $('#nav-count-devices').textContent = dash?.data?.devices ?? '';
-  $('#nav-count-sims').textContent = dash?.data?.sims ?? '';
-  $('#nav-count-wechats').textContent = dash?.data?.wechats ?? '';
+  const cnt = await api('nav-counts', { silent: true }).catch(() => null);
+  $('#nav-count-devices').textContent = cnt?.counts?.devices ?? '';
+  $('#nav-count-sims').textContent = cnt?.counts?.sims ?? '';
+  $('#nav-count-wechats').textContent = cnt?.counts?.wechats ?? '';
   if (state.user.is_super) {
     const tr = await api('trash', { silent: true }).catch(() => null);
     $('#nav-count-trash').textContent = tr ? (Object.values(tr.counts || {}).reduce((a, b) => a + b, 0) || '') : '';
   }
   loadNotifications();
   const hash = location.hash.replace('#', '');
-  renderView(VIEW_TITLES[hash] ? hash : 'dashboard');
+  renderView(VIEW_TITLES[hash] ? hash : '');
 }
 async function start() {
   try {
@@ -504,66 +493,13 @@ function renderView(name) {
   root.innerHTML = '';
   closePopover();
   const fn = {
-    dashboard: renderDashboard, devices: renderDevices, sims: renderSims,
+    devices: renderDevices, sims: renderSims,
     wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
     reports: renderReports, review: renderReview, leads: renderLeads, lookup: renderLookup,
     employees: renderEmployees, options: renderOptions, logs: renderLogs, users: renderUsers,
     trash: renderTrash,
   }[name];
   fn(root);
-}
-
-/* ---------------- dashboard ---------------- */
-async function renderDashboard(root) {
-  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
-  const d = (await api('dashboard')).data;
-  const stat = (label, val, foot, color) =>
-    `<div class="stat-card" style="--accent:${color}"><div class="stat-label">${label}</div><div class="stat-value">${val}</div><div class="stat-foot">${foot}</div></div>`;
-  const dist = (title, rows, nav, filterKey, colorFn = barColor) => {
-    const total = rows.reduce((s, r) => s + r.cnt, 0) || 1;
-    return `<div class="card"><div class="card-head"><h3>${title}</h3><small>点击跳转明细</small></div><div class="card-body">
-      ${rows.length ? rows.map(r => `<div class="dist-row" data-nav="${nav}" data-filter="${filterKey}" data-value="${esc(r.status || r.name)}">
-        <div class="dist-name" title="${esc(r.status || r.name)}">${esc(r.status || r.name || '空')}</div>
-        <div class="dist-bar"><div class="dist-fill" style="width:${(r.cnt / total * 100).toFixed(1)}%;background:${colorFn(r.status || r.name || '')}"></div></div>
-        <div class="dist-num">${r.cnt}</div></div>`).join('') : '<div class="empty">暂无数据</div>'}
-    </div></div>`;
-  };
-  root.innerHTML = `
-    <div class="stats-grid">
-      ${stat('设备总数', d.devices, `双卡设备 ${d.dual_slot} 台 · 卡槽1账号 ${d.slot1_accounts} 个`, '#2563eb')}
-      ${stat('手机卡总数', d.sims, `使用中 ${d.sim_usage.find(x => x.name === '使用中')?.cnt || 0} 张`, '#16a34a')}
-      ${stat('微信号总数', d.wechats, '已登记微信账号', '#8b5cf6')}
-      ${stat('备注 / 注销卡', `${d.notes} / ${d.cancelled}`, '动态记录与注销号码', '#f59e0b')}
-    </div>
-    <div class="dash-grid">
-      ${dist('设备账号状态分布', d.device_status, 'devices', 'status')}
-      ${dist('手机卡使用情况', d.sim_usage, 'sims', 'usage')}
-      ${dist('手机卡抖音状态', d.sim_douyin, 'sims', 'douyin')}
-      ${dist('运营商分布（卡槽）', d.operator_dist, 'devices', 'carrier', barColor)}
-    </div>
-    <div class="dash-grid">
-      <div class="card"><div class="card-head"><h3>运营人设备数量 TOP 10</h3></div><div class="card-body">
-        ${d.top_operators.map((r, i) => `<div class="dist-row" data-nav="devices" data-filter="operator" data-value="${esc(r.name)}">
-          <div class="dist-name">${i + 1}. ${esc(r.name)}</div>
-          <div class="dist-bar"><div class="dist-fill" style="width:${(r.cnt / (d.top_operators[0]?.cnt || 1) * 100).toFixed(1)}%;background:#2563eb"></div></div>
-          <div class="dist-num">${r.cnt}</div></div>`).join('')}
-      </div></div>
-      <div class="card"><div class="card-head"><h3>最近备注</h3><a class="link-btn" href="#notes">查看全部 →</a></div><div class="card-body">
-        ${d.recent_notes.map(n => `<div style="padding:7px 0;border-bottom:1px dashed #edf2f7"><span class="muted" style="font-size:12px">${ts(n.note_date)}</span><div>${esc(n.content)}</div></div>`).join('') || '<div class="empty">暂无备注</div>'}
-      </div></div>
-    </div>
-    <div class="card"><div class="card-head"><h3>最近操作记录</h3><a class="link-btn" href="#logs">全部日志 →</a></div>
-      <div class="table-scroll"><table><thead><tr><th>时间</th><th>管理员</th><th>操作</th><th>对象</th><th>详情</th></tr></thead><tbody>
-      ${d.recent_logs.map(l => `<tr><td class="num muted">${ts(l.created_at)}</td><td>${ts(l.admin)}</td><td>${ts(l.action)}</td><td>${ts(l.entity)}</td><td>${esc(l.detail)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">暂无操作记录</td></tr>'}
-      </tbody></table></div></div>`;
-  root.querySelectorAll('.dist-row[data-nav]').forEach(el => el.addEventListener('click', () => {
-    if (!can(el.dataset.nav)) return toast('当前账号没有该模块的访问权限', 'err');
-    const t = tstate(el.dataset.nav);
-    t.filters[el.dataset.filter] = el.dataset.value;
-    t.page = 1;
-    location.hash = '#' + el.dataset.nav;
-    if (state.view === el.dataset.nav) renderView(el.dataset.nav);
-  }));
 }
 
 /* ---------------- shared table helpers ---------------- */
@@ -1779,9 +1715,6 @@ function renderLogs(root) {
 
 /* ---------------- organization tree & menu-tree authorization ---------------- */
 const MENU_TREE = [
-  { label: '总览', icon: '◫', children: [
-    { key: 'dashboard', label: '仪表盘', icon: '◫' },
-  ] },
   { label: '业务数据', icon: '▣', children: [
     { key: 'devices', label: '设备账号', icon: '▣' },
     { key: 'sims', label: '手机卡', icon: '▤' },

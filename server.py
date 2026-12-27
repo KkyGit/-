@@ -53,7 +53,7 @@ NOTE_FIELDS = [
 ]
 OPTION_CATEGORIES = ["负责人", "运营人", "主副卡", "使用状态", "账号状态", "抖音状态", "运营商", "绑定APP"]
 PERM_NAMES = {
-    "dashboard": "仪表盘", "devices": "设备账号", "sims": "手机卡", "wechats": "微信号",
+    "devices": "设备账号", "sims": "手机卡", "wechats": "微信号",
     "notes": "备注日志", "cancelled": "注销卡", "options": "选项字典",
     "reports": "客资上报", "review": "客资列表", "leads": "客资信息", "lookup": "客资查询",
     "employees": "人员管理", "departments": "部门管理", "logs": "操作日志", "users": "账号管理",
@@ -72,11 +72,11 @@ PERM_KEYS = list(PERM_NAMES.keys())
 DEFAULT_ROLES = {
     "super_admin": ("超级管理员", "全部菜单与操作权限，含账号权限管理", {k: "edit" for k in PERM_KEYS}),
     "operator": ("运营管理员", "可查看并编辑业务数据，不能管理账号权限", {
-        "dashboard": "view", "devices": "edit", "sims": "edit", "wechats": "edit",
+        "devices": "edit", "sims": "edit", "wechats": "edit",
         "notes": "edit", "cancelled": "edit", "options": "edit", "reports": "edit", "review": "none", "leads": "none", "lookup": "edit", "employees": "view", "departments": "view", "logs": "view",
     }),
     "viewer": ("只读查看", "仅可查看业务数据，不能新增、编辑、删除或改状态", {
-        "dashboard": "view", "devices": "view", "sims": "view", "wechats": "view",
+        "devices": "view", "sims": "view", "wechats": "view",
         "notes": "view", "cancelled": "view", "reports": "view", "review": "none", "leads": "none", "lookup": "none", "employees": "none", "departments": "none",
     }),
 }
@@ -300,13 +300,13 @@ def merge_level(a, b):
 
 DEFAULT_ORG_TREE = [
     ("设备运营组", "负责设备账号与抖音账号运营",
-     {"dashboard": "view", "devices": "edit", "notes": "view"}, 1),
+     {"devices": "edit", "notes": "view"}, 1),
     ("卡务组", "负责手机卡与注销卡管理",
-     {"dashboard": "view", "sims": "edit", "cancelled": "edit", "notes": "view"}, 2),
+     {"sims": "edit", "cancelled": "edit", "notes": "view"}, 2),
     ("微信运营组", "负责微信账号管理",
-     {"dashboard": "view", "wechats": "edit"}, 3),
+     {"wechats": "edit"}, 3),
     ("只读观察组", "仅查看业务数据",
-     {"dashboard": "view", "devices": "view", "sims": "view", "wechats": "view",
+     {"devices": "view", "sims": "view", "wechats": "view",
       "notes": "view", "cancelled": "view"}, 4),
 ]
 
@@ -991,9 +991,8 @@ class Handler(BaseHTTPRequestHandler):
         if root == "bootstrap" and method == "GET":
             return self.send_json({"ok": True, "user": admin, "options": self.get_options(conn),
                                    "defaults": {"admin": DEFAULT_ADMIN}, "perm_names": PERM_NAMES})
-        if root == "dashboard" and method == "GET":
-            self.require_perm(admin, "dashboard")
-            return self.send_json({"ok": True, "data": self.dashboard(conn)})
+        if root == "nav-counts" and method == "GET":
+            return self.send_json({"ok": True, "counts": self.nav_counts(conn)})
         if root == "options":
             if method == "GET":
                 return self.send_json({"ok": True, "options": self.get_options(conn)})
@@ -1725,39 +1724,12 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         return self.send_json({"ok": True})
 
-    def dashboard(self, conn):
-        d = {}
-        d["devices"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL").fetchone()[0]
-        d["dual_slot"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL AND TRIM(slot2_number)<>''").fetchone()[0]
-        d["slot1_accounts"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL AND (TRIM(slot1_number)<>'' OR TRIM(slot1_douyin_uid)<>'')").fetchone()[0]
-        d["slot2_accounts"] = conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL AND (TRIM(slot2_number)<>'' OR TRIM(slot2_douyin_uid)<>'')").fetchone()[0]
-        d["sims"] = conn.execute("SELECT COUNT(*) FROM sims WHERE deleted_at IS NULL").fetchone()[0]
-        d["wechats"] = conn.execute("SELECT COUNT(*) FROM wechats WHERE deleted_at IS NULL").fetchone()[0]
-        d["notes"] = conn.execute("SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL").fetchone()[0]
-        d["cancelled"] = conn.execute("SELECT COUNT(*) FROM cancelled WHERE deleted_at IS NULL").fetchone()[0]
-        d["device_status"] = [dict(r) for r in conn.execute(
-            """SELECT status, SUM(cnt) AS cnt FROM (
-                 SELECT slot1_status AS status, COUNT(*) AS cnt FROM devices WHERE deleted_at IS NULL AND TRIM(slot1_status)<>'' GROUP BY slot1_status
-                 UNION ALL SELECT slot2_status, COUNT(*) FROM devices WHERE deleted_at IS NULL AND TRIM(slot2_status)<>'' GROUP BY slot2_status
-               ) t GROUP BY status ORDER BY cnt DESC""")]
-        d["sim_usage"] = [dict(r) for r in conn.execute(
-            "SELECT usage_status AS name, COUNT(*) AS cnt FROM sims WHERE deleted_at IS NULL GROUP BY usage_status ORDER BY cnt DESC")]
-        d["sim_douyin"] = [dict(r) for r in conn.execute(
-            "SELECT douyin_status AS name, COUNT(*) AS cnt FROM sims WHERE deleted_at IS NULL GROUP BY douyin_status ORDER BY cnt DESC")]
-        d["operator_dist"] = [dict(r) for r in conn.execute(
-            """SELECT carrier AS name, SUM(cnt) AS cnt FROM (
-                 SELECT slot1_carrier AS carrier, COUNT(*) AS cnt FROM devices WHERE deleted_at IS NULL AND TRIM(slot1_carrier)<>'' GROUP BY slot1_carrier
-                 UNION ALL SELECT slot2_carrier, COUNT(*) FROM devices WHERE deleted_at IS NULL AND TRIM(slot2_carrier)<>'' GROUP BY slot2_carrier
-               ) t GROUP BY carrier ORDER BY cnt DESC""")]
-        d["top_operators"] = [dict(r) for r in conn.execute(
-            """SELECT operator AS name, COUNT(*) AS cnt FROM devices
-               WHERE deleted_at IS NULL AND TRIM(operator)<>'' AND operator NOT IN ('刷机','养号','注销中','禁言','后勤')
-               GROUP BY operator ORDER BY cnt DESC LIMIT 10""")]
-        d["recent_logs"] = [dict(r) for r in conn.execute(
-            "SELECT * FROM audit_logs ORDER BY id DESC LIMIT 8")]
-        d["recent_notes"] = [dict(r) for r in conn.execute(
-            "SELECT id, note_date, content FROM notes WHERE deleted_at IS NULL ORDER BY note_date DESC, id DESC LIMIT 5")]
-        return d
+    def nav_counts(self, conn):
+        return {
+            "devices": conn.execute("SELECT COUNT(*) FROM devices WHERE deleted_at IS NULL").fetchone()[0],
+            "sims": conn.execute("SELECT COUNT(*) FROM sims WHERE deleted_at IS NULL").fetchone()[0],
+            "wechats": conn.execute("SELECT COUNT(*) FROM wechats WHERE deleted_at IS NULL").fetchone()[0],
+        }
 
     # ---------- generic entity CRUD ----------
     CONFIG = {
