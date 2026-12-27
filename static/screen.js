@@ -102,6 +102,15 @@ $('#dlg-save').onclick = async () => {
   finally { btn.disabled = false; }
 };
 $('#dlg-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#dlg-save').click(); });
+$('#refresh').onclick = async () => {
+  const btn = $('#refresh');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '刷新中…';
+  await load();
+  btn.disabled = false;
+  btn.textContent = '↻ 刷新';
+};
 $('#fullscreen').onclick = () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   else document.documentElement.requestFullscreen().catch(() => toast('当前浏览器不支持全屏', true));
