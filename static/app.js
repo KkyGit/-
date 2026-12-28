@@ -246,6 +246,7 @@ function showLogin() {
   notifHasMore = false;
   $('#notif-list').innerHTML = '';
   $('#app-view').classList.add('hidden');
+  $('#boot-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
 }
 let notifRows = [];
@@ -453,6 +454,7 @@ async function enterApp() {
   applyNavCollapse();
   setTimeout(() => navEl.classList.remove('no-anim'), 60);
   $('#login-view').classList.add('hidden');
+  $('#boot-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   const cnt = await api('nav-counts', { silent: true }).catch(() => null);
   $('#nav-count-devices').textContent = cnt?.counts?.devices ?? '';
