@@ -1827,18 +1827,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"sender": a.get("sender", ""), "auth_code": "********" if a.get("auth_code") else "",
                  "smtp_host": a.get("smtp_host", "smtp.qq.com"), "smtp_port": int(a.get("smtp_port") or 465)}
                 for a in cfg.get("accounts", [])]
-            lines = []
-            if mail_mod.LOG_FILE.exists():
-                lines = mail_mod.LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
-            last = mail_mod.LAST_FILE.read_text(encoding="utf-8").strip() if mail_mod.LAST_FILE.exists() else ""
-            test_res = None
-            if mail_mod.TEST_RES.exists():
-                try:
-                    test_res = json.loads(mail_mod.TEST_RES.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
-            return self.send_json({"ok": True, "config": masked, "last_sent": last, "log": lines,
-                                   "test_result": test_res})
+            return self.send_json({"ok": True, "config": masked})
         if method == "POST" and not sub:
             body = self.read_json()
             old_codes = {a.get("sender"): a.get("auth_code", "") for a in cfg.get("accounts", [])}

@@ -2225,18 +2225,9 @@ async function renderMailConfig(root) {
           <span class="muted" style="font-size:12px;margin-left:10px">保存后定时脚本自动热加载，无需重启</span></div>
       </div>
     </div>
-    <div class="card">
-      <div class="card-head"><h3>立即测试发送</h3><small>测试发送不影响今晚定时发送</small></div>
-      <div class="card-body">
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <select id="mt-account" style="width:auto"></select>
-          <input id="mt-recip" placeholder="测试收件邮箱（留空发给全部收件人）" style="width:280px">
-          <button type="button" class="btn btn-primary" id="mt-send">发送大屏截图</button>
-        </div>
-        <div class="muted" style="font-size:12px;margin-top:10px">上次定时发送：${esc(d.last_sent || '尚未发送')}${d.test_result ? ' · 上次测试：' + esc(d.test_result.at) + ' ' + (d.test_result.ok ? '成功' : '失败：' + d.test_result.error) : ''}</div>
-        <div id="mt-log" class="muted" style="font-size:12px;white-space:pre-wrap;line-height:1.7;margin-top:10px">${esc((d.log || []).slice(-6).join('\n'))}</div>
-      </div>
-    </div>`;
+    <div class="card"><div class="card-body" style="display:flex;justify-content:center">
+      <button type="button" class="btn btn-primary" id="mt-send">立即发送</button>
+    </div></div>`;
 
   function drawAccounts() {
     $('#mail-accounts').innerHTML = cfg.accounts.length
@@ -2247,7 +2238,7 @@ async function renderMailConfig(root) {
         </tbody></table>`
       : '<div class="muted" style="font-size:13px">还没有发件账号，请先在下方添加。</div>';
     $$('#mail-accounts [data-del-acc]').forEach(b => b.onclick = () => {
-      cfg.accounts.splice(+b.dataset.delAcc, 1); drawAccounts(); drawTestAccounts();
+      cfg.accounts.splice(+b.dataset.delAcc, 1); drawAccounts();
     });
   }
   function drawRecips() {
@@ -2259,12 +2250,7 @@ async function renderMailConfig(root) {
       cfg.recipients.splice(+b.dataset.delRecip, 1); drawRecips();
     });
   }
-  function drawTestAccounts() {
-    $('#mt-account').innerHTML = cfg.accounts.length
-      ? cfg.accounts.map(a => `<option value="${esc(a.sender)}">${esc(a.sender)}</option>`).join('')
-      : '<option value="">无发件账号</option>';
-  }
-  drawAccounts(); drawRecips(); drawTestAccounts();
+  drawAccounts(); drawRecips();
 
   $('#ma-add').onclick = () => {
     const sender = $('#ma-sender').value.trim(), host = $('#ma-host').value.trim() || 'smtp.qq.com';
@@ -2273,7 +2259,7 @@ async function renderMailConfig(root) {
     if (cfg.accounts.some(a => a.sender === sender)) return toast('该发件邮箱已添加', 'err');
     cfg.accounts.push({ sender, smtp_host: host, smtp_port: port, auth_code: code });
     $('#ma-sender').value = ''; $('#ma-code').value = '';
-    drawAccounts(); drawTestAccounts();
+    drawAccounts();
   };
   $('#mr-add').onclick = () => {
     const v = $('#mr-input').value.trim();
@@ -2294,14 +2280,10 @@ async function renderMailConfig(root) {
       toast('大屏邮件配置已保存', 'ok'); renderMailConfig(root);
     } catch (ex) { toast(ex.message, 'err'); }
   });
-  $('#mt-send').onclick = () => withBusy($('#mt-send'), '发送中…', async () => {
+  $('#mt-send').onclick = () => withBusy($('#mt-send'), '提交中…', async () => {
     try {
-      const res = await api('mail-config/test', {
-        method: 'POST',
-        body: JSON.stringify({ sender: $('#mt-account').value, recipient: $('#mt-recip').value.trim() }),
-      });
-      toast('测试请求已提交，约 5 秒内发送，详见下方日志', 'ok');
-      setTimeout(() => renderMailConfig(root), 4000);
+      await api('mail-config/test', { method: 'POST', body: JSON.stringify({}) });
+      toast('已提交发送，请稍后查收邮件', 'ok');
     } catch (ex) { toast(ex.message, 'err'); }
   });
 }
