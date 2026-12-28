@@ -35,6 +35,7 @@ function renderSignOrders(data) {
     <span class="sign-no">${String(i + 1).padStart(2, '0')}</span>
     <span class="sign-customer">${esc(x.customer)}</span>
     <span class="sign-amount">${esc(x.amount)}</span>
+    <span>${esc(x.source)}</span>
     <span class="sign-owner">${esc(x.owner)}</span>
   </div>`).join('');
   $('#sign-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';

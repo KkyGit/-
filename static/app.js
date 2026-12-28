@@ -565,8 +565,8 @@ async function renderScreenManage(root) {
 const SCREEN_LIST_META = {
   'screen-signs': {
     label: '网络签单',
-    fields: [['customer', '客户'], ['amount', '签单金额'], ['owner', '签单人']],
-    tip: '每行一条，逗号或 Tab 分隔：客户, 签单金额, 签单人（如：戴总, 58.8w, 黄振栋）',
+    fields: [['customer', '客户'], ['amount', '签单金额'], ['source', '来源'], ['owner', '签单人']],
+    tip: '每行一条，逗号或 Tab 分隔：客户, 签单金额, 来源, 签单人（如：戴总, 58.8w, 小程序, 黄振栋）',
   },
   'screen-visits': {
     label: '到访记录',

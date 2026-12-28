@@ -83,11 +83,11 @@ DEFAULT_ROLES = {
 }
 
 DEFAULT_SIGN_ORDERS = [
-    ("戴总", "58.8w", "黄振栋"), ("罗总", "66w", "韦立杰"), ("欧建华", "70w", "谭韦业"),
-    ("马洪波", "73.8w", "华坚达"), ("阮腾清", "70w", "潘才宇"), ("王学奎", "78w", "韦立杰"),
-    ("章总", "70w", "韦立杰"), ("严总", "66.8w", "黄振栋"), ("黄小姐", "68w", "廖李"),
-    ("郭总", "68w", "韦立杰"), ("李总", "73w", "钟成安"), ("林总(拼)", "120w", "李芳玲"),
-    ("周总", "65.8w", "欧潇"),
+    ("戴总", "58.8w", "", "黄振栋"), ("罗总", "66w", "", "韦立杰"), ("欧建华", "70w", "", "谭韦业"),
+    ("马洪波", "73.8w", "", "华坚达"), ("阮腾清", "70w", "", "潘才宇"), ("王学奎", "78w", "", "韦立杰"),
+    ("章总", "70w", "", "韦立杰"), ("严总", "66.8w", "", "黄振栋"), ("黄小姐", "68w", "", "廖李"),
+    ("郭总", "68w", "", "韦立杰"), ("李总", "73w", "", "钟成安"), ("林总(拼)", "120w", "", "李芳玲"),
+    ("周总", "65.8w", "", "欧潇"),
 ]
 TODAY_STR = datetime.now().strftime("%Y-%m-%d")
 DEFAULT_VISITS = [
@@ -100,7 +100,8 @@ SCREEN_LIST_CONFIG = {
     "screen-signs": {
         "table": "screen_sign_orders", "perm": "screen_signs", "label": "网络签单",
         "title_key": "screen_sign_title", "default_title": "2026年网络签单",
-        "fields": (("customer", "客户", 191), ("amount", "签单金额", 64), ("owner", "签单人", 191)),
+        "fields": (("customer", "客户", 191), ("amount", "签单金额", 64),
+                   ("source", "来源", 191), ("owner", "签单人", 191)),
     },
     "screen-visits": {
         "table": "screen_visits", "perm": "screen_visits", "label": "到访记录",
@@ -771,6 +772,9 @@ def init_schema(conn):
     ensure_index(conn, "idx_employees_dept", "employees", "dept_id")
     ensure_index(conn, "idx_departments_parent", "departments", "parent_id")
     ensure_index(conn, "idx_departments_code", "departments", "code")
+    sign_cols = table_columns(conn, "screen_sign_orders")
+    if "source" not in sign_cols:
+        conn.execute("ALTER TABLE screen_sign_orders ADD COLUMN source VARCHAR(191) NOT NULL DEFAULT ''")
     visit_cols = table_columns(conn, "screen_visits")
     if "source" not in visit_cols:
         conn.execute("ALTER TABLE screen_visits ADD COLUMN source VARCHAR(191) NOT NULL DEFAULT ''")
