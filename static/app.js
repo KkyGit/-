@@ -1122,7 +1122,7 @@ function renderReports(root) {
         type === 'textarea'
           ? `<label class="field field-wide"><span>${label}</span><textarea name="report_${k}" class="long-text" rows="3" placeholder="请输入${label}"></textarea></label>`
           : `<label class="field"><span>${label}</span><input type="text" name="report_${k}" placeholder="请输入${label}"></label>`).join('')}</div>
-      <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="report-submit">上传并上报</button></div>`
+      <div style="display:flex;justify-content:flex-end;margin-top:18px"><button class="btn btn-primary" id="report-submit">上传并上报</button></div>`
         : '<span class="role-tag readonly">只读视图</span>'}
     </div>
   </div>
