@@ -182,7 +182,7 @@ function leadDetailModal(row) {
     <div class="modal-body"><div class="detail-grid">
       ${item('日期', row.lead_date)}${item('联系方式', row.contact)}${item('客户来源', row.source)}
       ${item('uid', row.uid)}${item('截流人', row.interceptor)}${item('性别', row.gender)}
-      ${item('ip（地区）', row.ip_region)}${item('对接人', row.dock_person)}${item('状态', row.status)}
+      ${item('ip（地区）', row.ip_region)}${item('对接人', row.dock_person)}
       ${item('客户情况', row.situation, true)}${item('备注', row.remark, true)}
       ${item('录入人 / 时间', (row.created_by || '—') + ' · ' + (row.created_at || '—'), true)}
     </div></div>
@@ -1332,13 +1332,12 @@ function renderLeads(root) {
       ${selectHtml('source', '客户来源', [], ts.filters.source)}
       ${selectHtml('interceptor', '截流人', [], ts.filters.interceptor)}
       ${selectHtml('dock_person', '对接人', [], ts.filters.dock_person)}
-      ${selectHtml('status', '状态', [], ts.filters.status)}
       <div class="spacer"></div><button class="btn btn-primary btn-sm" id="add-lead">+ 新增客资</button>
     </div>
     <div class="table-scroll" id="lead-table"></div><div id="pager" class="pager"></div>
   </div>`;
   const filterMap = { month: 'month', source: 'source', interceptor: 'interceptor',
-                      dock_person: 'dock_person', status: 'status' };
+                      dock_person: 'dock_person' };
   bindToolbar(root, ts, loadLeads, filterMap);
   $('#add-lead').onclick = () => leadForm(null);
   initFilters();
@@ -1358,7 +1357,6 @@ function renderLeads(root) {
     fill('source', d.options?.source || []);
     fill('interceptor', d.options?.interceptor || []);
     fill('dock_person', d.options?.dock_person || []);
-    fill('status', d.options?.status || []);
   }
 
   async function loadLeads() {
@@ -1367,7 +1365,7 @@ function renderLeads(root) {
       <th style="width:100px">日期</th><th style="width:140px">联系方式</th><th style="width:80px">来源</th>
       <th style="width:110px">uid</th><th style="width:80px">截流人</th><th style="width:55px">性别</th>
       <th style="width:80px">地区</th><th>客户情况</th><th style="width:80px">对接人</th>
-      <th style="width:70px">状态</th><th style="width:140px">操作</th>
+      <th style="width:140px">操作</th>
     </tr></thead><tbody>
       ${res.rows.map(r => `<tr data-id="${r.id}">
         <td class="num muted">${esc(r.lead_date || '—')}</td>
@@ -1379,9 +1377,8 @@ function renderLeads(root) {
         <td>${esc(r.ip_region || '—')}</td>
         <td><div class="remark-preview" title="${esc(r.situation || '')}">${esc(r.situation || '—')}</div>${r.remark ? `<div class="muted remark-preview" style="font-size:12px;margin-top:3px">备注：${esc(r.remark)}</div>` : ''}</td>
         <td>${esc(r.dock_person || '—')}</td>
-        <td>${esc(r.status || '—')}</td>
         <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-edit="${r.id}">编辑</button><button class="link-btn danger" data-del="${r.id}">删除</button></td>
-      </tr>`).join('') || '<tr><td colspan="11" class="empty">暂无客资信息</td></tr>'}
+      </tr>`).join('') || '<tr><td colspan="10" class="empty">暂无客资信息</td></tr>'}
       </tbody></table>`;
     renderPager(ts, res.total, loadLeads);
     $$('#lead-table [data-detail]').forEach(b => b.onclick = () => leadDetailModal(res.rows.find(x => x.id === +b.dataset.detail)));
@@ -1401,7 +1398,6 @@ function renderLeads(root) {
       { name: 'gender', label: '性别', value: row?.gender },
       { name: 'ip_region', label: 'ip（地区）', value: row?.ip_region },
       { name: 'dock_person', label: '对接人', value: row?.dock_person },
-      { name: 'status', label: '状态', value: row?.status },
       { name: 'situation', label: '客户情况', value: row?.situation, textarea: true, rows: 4 },
       { name: 'remark', label: '备注', value: row?.remark, textarea: true },
     ]}], async (d) => {

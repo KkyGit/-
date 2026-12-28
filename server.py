@@ -2740,11 +2740,11 @@ class Handler(BaseHTTPRequestHandler):
         if admin["is_super"]:
             ws = wb.create_sheet("客资信息")
             heads = ["日期", "联系方式", "客户来源", "uid", "截流人", "性别", "ip(地区)",
-                     "客户情况", "对接人", "状态", "备注", "录入人", "录入时间"]
+                     "客户情况", "对接人", "备注", "录入人", "录入时间"]
             for i, h in enumerate(heads, 3):
                 ws.cell(1, i, h)
             lead_cols = ("lead_date", "contact", "source", "uid", "interceptor", "gender",
-                         "ip_region", "situation", "dock_person", "status", "remark", "created_by", "created_at")
+                         "ip_region", "situation", "dock_person", "remark", "created_by", "created_at")
             for r, ld in enumerate(conn.execute("SELECT * FROM leads WHERE deleted_at IS NULL ORDER BY lead_date DESC, id DESC").fetchall(), 2):
                 for i, c in enumerate(lead_cols, 3):
                     ws.cell(r, i, ld[c])
