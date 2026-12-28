@@ -2270,10 +2270,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
-    def sync_lead_from_review(self, conn, admin, rid, lead_data, uploaded_at=""):
-        """审核通过时把管理员确认后的客资字段同步到 leads，日期取上报上传时间。"""
+    def sync_lead_from_review(self, conn, admin, rid, lead_data, uploaded_at="", assigned_to=""):
+        """审核通过时把管理员确认后的客资字段同步到 leads，日期取上报上传时间，分派人优先作为对接人。"""
         fields = {k: self.clean(str(lead_data.get(k) or ""), lim)
                   for k, lim in LEAD_FIELD_LIMITS.items()}
+        if assigned_to:
+            fields["dock_person"] = self.clean(assigned_to, LEAD_FIELD_LIMITS["dock_person"])
         upload_date = str(uploaded_at or "")[:10]
         fields["lead_date"] = upload_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", upload_date) \
             else datetime.now().strftime("%Y-%m-%d")
@@ -2366,7 +2368,7 @@ class Handler(BaseHTTPRequestHandler):
             audit(conn, admin["username"], "审核客资", "客资列表", sub,
                   f"{label}" + (" · " + note if note else ""))
             if status == "approved" and isinstance(body.get("lead"), dict):
-                self.sync_lead_from_review(conn, admin, int(sub), body["lead"], row["created_at"])
+                self.sync_lead_from_review(conn, admin, int(sub), body["lead"], row["created_at"], row["assigned_to"])
             elif status == "rejected":
                 self.unlink_lead_from_review(conn, admin, int(sub))
             notify(conn, row["username"], "review_" + status,
@@ -2386,6 +2388,20 @@ class Handler(BaseHTTPRequestHandler):
                 (assigned_to, admin["username"] if assigned_to else "", now() if assigned_to else "", now(), int(sub)))
             audit(conn, admin["username"], "分派客资", "客资列表", sub,
                   "分派给 " + assigned_to if assigned_to else "取消分派")
+            lead = conn.execute(
+                "SELECT id, dock_person FROM leads WHERE source_report_id=? AND deleted_at IS NULL",
+                (int(sub),)).fetchone()
+            if lead:
+                if assigned_to:
+                    conn.execute("UPDATE leads SET dock_person=?, updated_at=? WHERE id=?",
+                                 (assigned_to, now(), lead["id"]))
+                    audit(conn, admin["username"], "同步对接人", "客资信息", lead["id"],
+                          "分派给 " + assigned_to + " · 报告 #%s" % sub)
+                elif row["assigned_to"] and lead["dock_person"] == row["assigned_to"]:
+                    conn.execute("UPDATE leads SET dock_person='', updated_at=? WHERE id=?",
+                                 (now(), lead["id"]))
+                    audit(conn, admin["username"], "同步对接人", "客资信息", lead["id"],
+                          "取消分派 · 报告 #%s" % sub)
             conn.commit()
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")

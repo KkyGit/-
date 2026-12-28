@@ -1260,7 +1260,7 @@ function renderReview(root) {
           <div class="detail-item"><span>当前分派</span><strong>${row.assigned_to ? esc(row.assigned_to) : '未分派'}</strong></div>
         </div>
         <label class="field"><span>分配给谁</span><textarea name="assigned_to" class="short-text" rows="1" placeholder="填写姓名或账号，留空表示取消分派">${esc(row.assigned_to || '')}</textarea></label>
-        <div class="muted" style="font-size:12px;margin:-8px 0 0">分派结果会显示在「客资上报」记录中，操作会记入日志。</div>
+        <div class="muted" style="font-size:12px;margin:-8px 0 0">分派结果会显示在「客资上报」记录中；已同步到「客资信息」的记录，对接人字段会一并更新，操作会记入日志。</div>
       </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button><button type="submit" class="btn btn-primary">保存分派</button></div></form>`, 'narrow');
     $('#assign-form').onsubmit = (e) => {
       e.preventDefault();
