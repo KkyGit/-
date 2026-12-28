@@ -21,6 +21,34 @@ async function api(path, opts = {}) {
   }
   return data;
 }
+const SIGN_ORDERS = [
+  ['戴总', '58.8w', '黄振栋', '陈总'],
+  ['罗总', '66w', '韦立杰', '陈总'],
+  ['欧建华', '70w', '谭韦业', '陈总'],
+  ['马洪波', '73.8w', '华坚达', '陈总'],
+  ['阮腾清', '70w', '潘才宇', '陈总'],
+  ['王学奎', '78w', '韦立杰', '王继均'],
+  ['章总', '70w', '韦立杰', '王继均'],
+  ['严总', '66.8w', '黄振栋', '余跃鹏'],
+  ['黄小姐', '68w', '廖李', '钟成安'],
+  ['郭总', '68w', '韦立杰', '钟成安'],
+  ['李总', '73w', '钟成安', '冯总'],
+  ['林总(拼)', '120w', '李芳玲', '郭晓峰'],
+  ['周总', '65.8w', '欧潇', '钟成安'],
+];
+function renderSignOrders() {
+  const total = SIGN_ORDERS.reduce((s, x) => s + parseFloat(x[1]), 0);
+  $('#sign-count').textContent = '共 ' + SIGN_ORDERS.length + ' 单';
+  $('#sign-total').innerHTML = '签单合计 <b>' + Number(total.toFixed(1)) + 'w</b>';
+  const rows = SIGN_ORDERS.map((x, i) => `<div class="sign-grid sign-row">
+    <span class="sign-no">${String(i + 1).padStart(2, '0')}</span>
+    <span class="sign-customer">${esc(x[0])}</span>
+    <span class="sign-amount">${esc(x[1])}</span>
+    <span class="sign-owner">${esc(x[2])}</span>
+    <span class="sign-parent">${esc(x[3])}</span>
+  </div>`).join('');
+  $('#sign-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
+}
 let lastScores = {};
 let editingGroup = null;
 function render(data) {
@@ -119,6 +147,7 @@ function tickClock() {
   $('#clock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 tickClock();
+renderSignOrders();
 setInterval(tickClock, 1000);
 load();
 setInterval(load, 10000);
