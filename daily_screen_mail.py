@@ -148,7 +148,8 @@ def run_once(cfg):
 
 def main():
     cfg = load_config()
-    DATA.mkdir(exist_ok=True)
+    if not DATA.exists():
+        DATA.mkdir(exist_ok=True)
     if "--now" in sys.argv:
         run_once(cfg)
         return
