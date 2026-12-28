@@ -8,7 +8,7 @@
 
 执行前先确认用户已把下面 2 项拷到新机器：
 
-1. `account_admin.sql` —— MySQL 全库导出文件（旧机已备好当前快照 `data/account_admin.sql`，约 626KB；正式切机前请旧机停服务后重新导出一次）
+1. `account_admin.sql` —— MySQL 全库导出文件（旧机已备好当前快照 `data/account_admin.sql`，约 720KB，含 12 月 378 条客资共 2903 条；正式切机前请旧机停服务后重新导出一次）
 2. `data/uploads/` —— 客资上报的凭证图片目录（**不在 MySQL 里，必须单独拷**）
 
 `data/mysql.json` **不要拷旧机的**，新机按第 4 步直接手写，密码填 `123456`。
@@ -58,7 +58,7 @@ git clone https://github.com/KkyGit/-.git 账号管理后台
 cd 账号管理后台
 ```
 
-确认拉到的是最新版（应包含 `notifications` 表相关代码、`static/app.js` 里有 `renderTrash`，HEAD 至少为 `7d596d7`）。
+确认拉到的是最新版（应包含 `notifications` 表相关代码、`static/app.js` 里有 `renderTrash`、`REPORT_FIELDS`、`renderScreenManage`，HEAD 至少为 `e54a416`）。
 
 ### 4. 放置 data 目录
 
@@ -165,6 +165,8 @@ python3 server.py --host 0.0.0.0 --port 8000
 7. 旧上报记录的凭证图片缩略图能正常显示（验证 `data/uploads/` 已拷对）
 8. 手机浏览器访问 `http://<新机IP>:8000/` 能用运营账号正常上报与查询
 9. 打开 `http://<新机IP>:8000/screen`（或后台「大屏 → 目标大屏」）能看到 A/B/C 三组组长与 12 名组员；组长账号可设置本组今日目标，审核通过一条客资后对应组员完成数 +1
+10. 「客资上报」为 6 个独立手填字段（联系方式 / UID / 来源 / 性别 / 地区 / 情况），「情况」为独占一行文本域，上报按钮与表单有间距；刷新页面先显示「加载中…」，不闪登录框
+11. 上报后超管在「客资列表」点「通过」：弹窗自动提取字段并预填，客资日期自动取上报时间，确认后「客资信息」新增一条；点「分派」填写对接人后，已同步客资的「对接人」字段同步更新
 
 ## 禁止事项
 
