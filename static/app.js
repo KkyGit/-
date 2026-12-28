@@ -18,6 +18,15 @@ const PERM_NAMES = {
   reports: '客资上报', review: '客资列表', leads: '客资信息', lookup: '客资查询',
   employees: '人员管理', logs: '操作日志', users: '账号管理', trash: '回收站',
 };
+const REPORT_FIELDS = [
+  ['contact', '联系方式', 'text'], ['uid', 'UID', 'text'], ['source', '来源', 'text'],
+  ['gender', '性别', 'text'], ['ip_region', '地区', 'text'], ['situation', '情况', 'textarea'],
+];
+function reportSummary(r) {
+  const parts = REPORT_FIELDS.map(([k, label]) => r[k] ? `${label}：${r[k]}` : '').filter(Boolean);
+  if (r.remark) parts.push(r.remark);
+  return parts.join('\n');
+}
 const state = { user: null, options: {}, view: '', tableState: {}, revealed: new Set() };
 const TOKEN_KEY = 'account_admin_token';
 const NAV_GROUP_KEY = 'account_admin_nav_groups';
@@ -158,7 +167,7 @@ function openReportDetail(row) {
         <div class="detail-item"><span>分派给</span><strong>${row.assigned_to ? esc(row.assigned_to) : '—'}</strong></div>
         <div class="detail-item"><span>分派人 / 时间</span><strong>${row.assigned_by ? esc(row.assigned_by + ' · ' + row.assigned_at) : '—'}</strong></div>
       </div></div>
-      <div class="form-section"><h4>上报备注</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(row.remark || '—')}</div></div>
+      <div class="form-section"><h4>上报信息</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(reportSummary(row) || '—')}</div></div>
       <div class="form-section"><h4>审核意见</h4><div class="detail-item" style="white-space:pre-wrap;line-height:1.7">${esc(row.review_note || '—')}</div></div>
       <div class="form-section"><h4>凭证图片（${(row.files || []).length} 张）</h4>
         <div class="report-imgs">${(row.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div>
@@ -1109,7 +1118,10 @@ function renderReports(root) {
         <div class="upload-tip"><span class="tip-desktop">点击选择图片，或将截图拖到这里（可一次选择多张）</span><span class="tip-mobile">点击拍照或从相册选择图片（可多选）</span></div>
         <div class="thumb-list" id="report-preview"></div>
       </div>
-      <label class="field" style="margin-top:14px"><span>备注（按「标签：值」填写，审核通过后自动提取到客资信息）</span><textarea id="report-remark" class="long-text" rows="4" placeholder="示例：&#10;日期：2026-12-27&#10;联系方式：wx123456&#10;UID：12345678&#10;来源：抖音&#10;性别：女&#10;地区：江苏&#10;情况：咨询代运营&#10;对接人：陈总"></textarea></label>
+      <div class="form-grid" style="margin-top:14px">${REPORT_FIELDS.map(([k, label, type]) =>
+        `<label class="field"><span>${label}</span>${type === 'textarea'
+          ? `<textarea name="report_${k}" class="short-text" rows="1" placeholder="请输入${label}"></textarea>`
+          : `<input type="text" name="report_${k}" placeholder="请输入${label}">`}</label>`).join('')}</div>
       <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="report-submit">上传并上报</button></div>`
         : '<span class="role-tag readonly">只读视图</span>'}
     </div>
@@ -1150,11 +1162,11 @@ function renderReports(root) {
         method: 'POST',
         body: JSON.stringify({ images: pending.map(p => ({ name: p.name, data: p.data })) }),
       });
-      await api('reports', {
-        method: 'POST',
-        body: JSON.stringify({ remark: $('#report-remark').value.trim(), files: up.files.map(f => f.name) }),
-      });
-      pending = []; renderPreview(); $('#report-remark').value = '';
+      const payload = { files: up.files.map(f => f.name) };
+      $$('[name^="report_"]').forEach(el => { payload[el.name.slice(7)] = String(el.value || '').trim(); });
+      await api('reports', { method: 'POST', body: JSON.stringify(payload) });
+      pending = []; renderPreview();
+      $$('[name^="report_"]').forEach(el => { el.value = ''; });
       toast('上报成功', 'ok'); loadReports();
     } catch (ex) { toast(ex.message, 'err'); }
     finally { btn.disabled = false; btn.textContent = '上传并上报'; }
@@ -1166,7 +1178,7 @@ function renderReports(root) {
     $('#report-table').innerHTML = `<table><thead><tr><th style="width:260px">凭证图片</th><th>备注</th><th style="width:120px">分派给</th><th style="width:100px">审核状态</th><th style="width:150px">上报时间</th><th style="width:160px">操作</th></tr></thead><tbody>
       ${res.rows.map(r => `<tr data-id="${r.id}">
         <td data-label="凭证图片"><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
-        <td data-label="备注"><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}</td>
+        <td data-label="上报信息"><div class="remark-preview">${esc(reportSummary(r) || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}</td>
         <td data-label="分派给">${r.assigned_to ? `<span class="tag">${esc(r.assigned_to)}</span>` : '<span class="muted">—</span>'}</td>
         <td data-label="审核状态">${reviewBadge(r.review_status)}</td>
         <td data-label="上报时间" class="num muted">${esc(r.created_at)}</td>
@@ -1179,10 +1191,10 @@ function renderReports(root) {
     });
     $$('#report-table [data-edit]').forEach(b => b.onclick = () => {
       const r = res.rows.find(x => x.id === +b.dataset.edit);
-      openForm('编辑上报备注', [{ title: '上报信息', fields: [
-        { name: 'remark', label: '备注', value: r.remark, textarea: true },
-      ]}], async (d) => {
-        await api('reports/' + r.id, { method: 'PUT', body: JSON.stringify({ remark: d.remark }) });
+      openForm('编辑上报信息', [{ title: '上报信息', fields: REPORT_FIELDS.map(([k, label]) => ({
+        name: k, label, value: r[k], textarea: k === 'situation'
+      })) }], async (d) => {
+        await api('reports/' + r.id, { method: 'PUT', body: JSON.stringify(d) });
         toast('已更新', 'ok'); loadReports();
       });
     });
@@ -1212,12 +1224,12 @@ function renderReview(root) {
     const status = $('#review-filter').value;
     const res = await api('review' + (status ? '?status=' + encodeURIComponent(status) : ''));
     $('#review-table').innerHTML = `<table><thead><tr>
-      <th style="width:240px">凭证图片</th><th>备注 / 审核意见</th><th style="width:100px">上报人</th>
+      <th style="width:240px">凭证图片</th><th>上报信息 / 审核意见</th><th style="width:100px">上报人</th>
       <th style="width:120px">分派给</th><th style="width:150px">上报时间</th><th style="width:100px">审核状态</th><th style="width:260px">操作</th>
     </tr></thead><tbody>
       ${res.rows.map(r => `<tr data-id="${r.id}">
         <td><div class="report-imgs">${(r.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('') || '<span class="muted">无图片</span>'}</div></td>
-        <td><div class="remark-preview">${esc(r.remark || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}${r.reviewed_by ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(r.reviewed_by)} · ${esc(r.reviewed_at)}</div>` : ''}</td>
+        <td><div class="remark-preview">${esc(reportSummary(r) || '—')}</div>${r.review_note ? `<div class="muted remark-preview" style="font-size:12px;margin-top:4px">审核意见：${esc(r.review_note)}</div>` : ''}${r.reviewed_by ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(r.reviewed_by)} · ${esc(r.reviewed_at)}</div>` : ''}</td>
         <td>${esc(r.username)}</td>
         <td>${r.assigned_to ? `<span class="tag">${esc(r.assigned_to)}</span><div class="muted" style="font-size:11px;margin-top:3px">${esc(r.assigned_by || '')}</div>` : '<span class="muted">—</span>'}</td>
         <td class="num muted">${esc(r.created_at)}</td>
@@ -1260,11 +1272,6 @@ function renderReview(root) {
     };
   }
 
-  const LEAD_LABELS = [
-    ['lead_date', '日期'], ['contact', '联系方式'], ['uid', 'UID'], ['source', '来源'],
-    ['interceptor', '拦截人'], ['gender', '性别'], ['ip_region', '地区'],
-    ['situation', '情况'], ['dock_person', '对接人'], ['status', '状态'], ['remark', '备注'],
-  ];
   function openReview(row, status) {
     const approve = status === 'approved';
     modal(`<div class="modal-head"><h3>${approve ? '审核通过' : '审核驳回'} · ${esc(row.username)} 的上报</h3><button class="icon-btn" data-close>×</button></div>
@@ -1274,7 +1281,7 @@ function renderReview(root) {
             <div class="detail-item"><span>上报人</span><strong>${esc(row.username)}</strong></div>
             <div class="detail-item"><span>上报时间</span><strong>${esc(row.created_at)}</strong></div>
           </div>
-          <div class="detail-item" style="margin-top:12px"><span>上报备注</span><div style="white-space:pre-wrap;max-height:220px;overflow:auto;line-height:1.7">${esc(row.remark || '—')}</div></div>
+          <div class="detail-item" style="margin-top:12px"><span>上报信息</span><div style="white-space:pre-wrap;max-height:220px;overflow:auto;line-height:1.7">${esc(reportSummary(row) || '—')}</div></div>
           <div class="report-imgs" style="margin-top:12px">${(row.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('')}</div>
           <div class="muted" style="font-size:12px;margin-top:8px">当前状态：${reviewBadge(row.review_status)}</div>
         </div>
@@ -1292,7 +1299,7 @@ function renderReview(root) {
         const unparsed = (res.fields?._unparsed || []).length
           ? `<div class="muted" style="font-size:12px;margin-top:10px">未识别文本：${esc(res.fields._unparsed.join(' / ').slice(0, 200))}（可手动补到下方字段）</div>` : '';
         box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4>${dup}
-          <div class="form-grid">${LEAD_LABELS.map(([k, label]) =>
+          <div class="form-grid">${REPORT_FIELDS.map(([k, label]) =>
             `<label class="field"><span>${label}</span><input type="text" name="lead_${k}" value="${esc(f[k] || '')}"></label>`).join('')}</div>${unparsed}</div>`;
       }).catch(() => {});
     }

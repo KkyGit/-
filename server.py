@@ -104,6 +104,10 @@ LEAD_FIELD_LIMITS = {
     "interceptor": 255, "gender": 64, "ip_region": 255,
     "situation": 2000, "dock_person": 255, "status": 255, "remark": 2000,
 }
+REPORT_LEAD_LIMITS = {
+    "contact": 191, "uid": 191, "source": 255,
+    "gender": 64, "ip_region": 255, "situation": 2000,
+}
 
 
 def extract_lead_fields(text):
@@ -615,6 +619,9 @@ def init_schema(conn):
         reviewed_by VARCHAR(191) NOT NULL DEFAULT '', reviewed_at VARCHAR(32) NOT NULL DEFAULT '',
         assigned_to VARCHAR(191) NOT NULL DEFAULT '', assigned_by VARCHAR(191) NOT NULL DEFAULT '',
         assigned_at VARCHAR(32) NOT NULL DEFAULT '',
+        contact VARCHAR(191) NOT NULL DEFAULT '', uid VARCHAR(191) NOT NULL DEFAULT '',
+        source VARCHAR(255) NOT NULL DEFAULT '', gender VARCHAR(64) NOT NULL DEFAULT '',
+        ip_region VARCHAR(255) NOT NULL DEFAULT '', situation VARCHAR(2000) NOT NULL DEFAULT '',
         created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS leads (
@@ -736,7 +743,13 @@ def init_schema(conn):
                      ("reviewed_at", "VARCHAR(32) NOT NULL DEFAULT ''"),
                      ("assigned_to", "VARCHAR(191) NOT NULL DEFAULT ''"),
                      ("assigned_by", "VARCHAR(191) NOT NULL DEFAULT ''"),
-                     ("assigned_at", "VARCHAR(32) NOT NULL DEFAULT ''")):
+                     ("assigned_at", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                     ("contact", "VARCHAR(191) NOT NULL DEFAULT ''"),
+                     ("uid", "VARCHAR(191) NOT NULL DEFAULT ''"),
+                     ("source", "VARCHAR(255) NOT NULL DEFAULT ''"),
+                     ("gender", "VARCHAR(64) NOT NULL DEFAULT ''"),
+                     ("ip_region", "VARCHAR(255) NOT NULL DEFAULT ''"),
+                     ("situation", "VARCHAR(2000) NOT NULL DEFAULT ''")):
         if col not in report_cols:
             conn.execute("ALTER TABLE reports ADD COLUMN %s %s" % (col, ddl))
     lead_cols = table_columns(conn, "leads")
@@ -2205,16 +2218,19 @@ class Handler(BaseHTTPRequestHandler):
             files = self._validate_files(body.get("files", []))
             if not files:
                 raise APIError(400, "请至少上传一张图片")
+            vals = {k: self.clean(str(body.get(k) or ""), lim) for k, lim in REPORT_LEAD_LIMITS.items()}
             t = now()
+            cols = ["remark", "files", "username"] + list(REPORT_LEAD_LIMITS) + ["created_at", "updated_at"]
+            args = [remark, json.dumps(files, ensure_ascii=False), admin["username"]] + \
+                   list(vals.values()) + [t, t]
             cur = conn.execute(
-                "INSERT INTO reports(remark, files, username, created_at, updated_at) VALUES(?,?,?,?,?)",
-                (remark, json.dumps(files, ensure_ascii=False), admin["username"], t, t))
+                "INSERT INTO reports(%s) VALUES(%s)" % (",".join(cols), ",".join(["?"] * len(cols))), args)
             audit(conn, admin["username"], "新增", "客资上报", cur.lastrowid,
-                  f"{len(files)}张图片" + (" · " + remark if remark else ""))
+                  f"{len(files)}张图片" + (" · " + (vals["contact"] or remark) if (vals["contact"] or remark) else ""))
             notify_super_admins(
                 conn, ntype="report_submitted",
                 title=f"{admin['username']} 提交了客资上报",
-                content=remark[:120] or f"{len(files)} 张凭证图片", report_id=cur.lastrowid)
+                content=vals["contact"] or remark[:120] or f"{len(files)} 张凭证图片", report_id=cur.lastrowid)
             conn.commit()
             return self.send_json({"ok": True, "id": cur.lastrowid})
         if method == "PUT" and sub:
@@ -2230,9 +2246,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 current = []
             files = self._validate_files(body.get("files", current))
-            conn.execute("UPDATE reports SET remark=?, files=?, updated_at=? WHERE id=?",
-                         (remark, json.dumps(files, ensure_ascii=False), now(), int(sub)))
-            audit(conn, admin["username"], "编辑", "客资上报", sub, remark or "更新凭证")
+            vals = {k: self.clean(str(body.get(k, row[k] or "")), lim) for k, lim in REPORT_LEAD_LIMITS.items()}
+            sets = ["remark=?", "files=?"] + [k + "=?" for k in REPORT_LEAD_LIMITS] + ["updated_at=?"]
+            args = [remark, json.dumps(files, ensure_ascii=False)] + list(vals.values()) + [now(), int(sub)]
+            conn.execute("UPDATE reports SET %s WHERE id=?" % ",".join(sets), args)
+            audit(conn, admin["username"], "编辑", "客资上报", sub, remark or vals["contact"] or "更新凭证")
             conn.commit()
             return self.send_json({"ok": True})
         if method == "DELETE" and sub:
@@ -2306,6 +2324,11 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 raise APIError(404, "记录不存在")
             fields = extract_lead_fields(row["remark"])
+            for k in REPORT_LEAD_LIMITS:
+                if row[k]:
+                    fields[k] = row[k]
+            fields.pop("lead_date", None)
+            fields.pop("dock_person", None)
             linked = conn.execute(
                 "SELECT id, contact, uid FROM leads WHERE source_report_id=? AND deleted_at IS NULL",
                 (int(sub),)).fetchone()
