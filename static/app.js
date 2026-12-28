@@ -570,8 +570,8 @@ const SCREEN_LIST_META = {
   },
   'screen-visits': {
     label: '到访记录',
-    fields: [['customer', '客户'], ['visit_time', '到访时间'], ['receiver', '接待人']],
-    tip: '每行一条，逗号或 Tab 分隔：客户, 到访时间, 接待人（如：戴总, 09:30, 黄振栋）',
+    fields: [['customer', '客户'], ['visit_time', '到访时间'], ['source', '来源'], ['receiver', '接待人']],
+    tip: '每行一条，逗号或 Tab 分隔：客户, 到访时间, 来源, 接待人（如：戴总, 09:30, 小程序, 黄振栋）',
   },
 };
 async function renderScreenList(root, type) {
@@ -615,7 +615,14 @@ async function renderScreenList(root, type) {
 
   function formFields(row) {
     return [{ title: '基本信息', fields: [
-      ...meta.fields.map(([k, lb]) => ({ name: k, label: lb, value: row ? row[k] : '', required: true })),
+      ...meta.fields.map(([k, lb]) => {
+        let v = row ? (row[k] || '') : '';
+        if (k === 'visit_time' && /^\d{1,2}:\d{2}$/.test(v)) {
+          v = String(Number(v.split(':')[0])).padStart(2, '0') + ':' + v.split(':')[1];
+        }
+        return { name: k, label: lb, value: v, required: k !== 'source',
+          ...(k === 'visit_time' ? { type: 'time' } : {}) };
+      }),
       { name: 'sort_order', label: '排序（小的在前）', value: row ? (row.sort_order ?? 0) : rows.length, type: 'number' },
     ] }];
   }

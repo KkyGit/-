@@ -52,6 +52,7 @@ function renderVisitRecords(data) {
     <span class="sign-no">${String(i + 1).padStart(2, '0')}</span>
     <span class="sign-customer">${esc(x.customer)}</span>
     <span class="visit-time">${esc(x.visit_time)}</span>
+    <span>${esc(x.source)}</span>
     <span class="sign-owner">${esc(x.receiver)}</span>
   </div>`).join('');
   $('#visit-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';

@@ -90,10 +90,10 @@ DEFAULT_SIGN_ORDERS = [
     ("周总", "65.8w", "欧潇"),
 ]
 DEFAULT_VISITS = [
-    ("戴总", "09:30", "黄振栋"), ("罗总", "10:05", "韦立杰"), ("欧建华", "10:42", "谭韦业"),
-    ("马洪波", "11:15", "华坚达"), ("阮腾清", "13:20", "潘才宇"), ("王学奎", "14:10", "韦立杰"),
-    ("章总", "14:48", "韦立杰"), ("严总", "15:30", "黄振栋"), ("黄小姐", "16:12", "廖李"),
-    ("郭总", "17:05", "韦立杰"),
+    ("戴总", "09:30", "", "黄振栋"), ("罗总", "10:05", "", "韦立杰"), ("欧建华", "10:42", "", "谭韦业"),
+    ("马洪波", "11:15", "", "华坚达"), ("阮腾清", "13:20", "", "潘才宇"), ("王学奎", "14:10", "", "韦立杰"),
+    ("章总", "14:48", "", "韦立杰"), ("严总", "15:30", "", "黄振栋"), ("黄小姐", "16:12", "", "廖李"),
+    ("郭总", "17:05", "", "韦立杰"),
 ]
 SCREEN_LIST_CONFIG = {
     "screen-signs": {
@@ -104,7 +104,8 @@ SCREEN_LIST_CONFIG = {
     "screen-visits": {
         "table": "screen_visits", "perm": "screen_visits", "label": "到访记录",
         "title_key": "screen_visit_title", "default_title": "今日到访记录",
-        "fields": (("customer", "客户", 191), ("visit_time", "到访时间", 64), ("receiver", "接待人", 191)),
+        "fields": (("customer", "客户", 191), ("visit_time", "到访时间", 64),
+                   ("source", "来源", 191), ("receiver", "接待人", 191)),
     },
 }
 
@@ -710,6 +711,7 @@ def init_schema(conn):
         id INTEGER PRIMARY KEY AUTO_INCREMENT,
         customer VARCHAR(191) NOT NULL DEFAULT '',
         visit_time VARCHAR(64) NOT NULL DEFAULT '',
+        source VARCHAR(191) NOT NULL DEFAULT '',
         receiver VARCHAR(191) NOT NULL DEFAULT '',
         sort_order INTEGER NOT NULL DEFAULT 0,
         created_at VARCHAR(32) NOT NULL,
@@ -768,6 +770,9 @@ def init_schema(conn):
     ensure_index(conn, "idx_employees_dept", "employees", "dept_id")
     ensure_index(conn, "idx_departments_parent", "departments", "parent_id")
     ensure_index(conn, "idx_departments_code", "departments", "code")
+    visit_cols = table_columns(conn, "screen_visits")
+    if "source" not in visit_cols:
+        conn.execute("ALTER TABLE screen_visits ADD COLUMN source VARCHAR(191) NOT NULL DEFAULT ''")
     # 首次运行把原大屏底部的静态签单 / 到访示例迁入数据库，之后完全由后台维护
     for root, defaults in (("screen-signs", DEFAULT_SIGN_ORDERS), ("screen-visits", DEFAULT_VISITS)):
         cfg = SCREEN_LIST_CONFIG[root]
