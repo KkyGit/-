@@ -1300,7 +1300,7 @@ function renderReview(root) {
         const dup = res.dup_count ? `<div class="login-error show" style="margin:0 0 12px">库中已有 ${res.dup_count} 条相同联系方式/UID 的客资，请核对是否重复录入</div>` : '';
         const unparsed = (res.fields?._unparsed || []).length
           ? `<div class="muted" style="font-size:12px;margin-top:10px">未识别文本：${esc(res.fields._unparsed.join(' / ').slice(0, 200))}（可手动补到下方字段）</div>` : '';
-        box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4><div class="muted" style="font-size:12px;margin:0 0 10px">客资日期自动取上报时间（${esc((row.created_at || '').slice(0, 10))}），无需填写</div>${dup}
+        box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4><div class="muted" style="font-size:12px;margin:0 0 10px">客资日期自动取上报时间（${esc((row.created_at || '').slice(0, 10))}），截流人自动取上传人，对接人取分派人员，无需填写</div>${dup}
           <div class="form-grid">${REPORT_FIELDS.map(([k, label, type]) =>
             type === 'textarea'
               ? `<label class="field field-wide"><span>${label}</span><textarea name="lead_${k}" class="long-text" rows="3">${esc(f[k] || '')}</textarea></label>`
