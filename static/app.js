@@ -1119,9 +1119,9 @@ function renderReports(root) {
         <div class="thumb-list" id="report-preview"></div>
       </div>
       <div class="form-grid" style="margin-top:14px">${REPORT_FIELDS.map(([k, label, type]) =>
-        `<label class="field"><span>${label}</span>${type === 'textarea'
-          ? `<textarea name="report_${k}" class="short-text" rows="1" placeholder="请输入${label}"></textarea>`
-          : `<input type="text" name="report_${k}" placeholder="请输入${label}">`}</label>`).join('')}</div>
+        type === 'textarea'
+          ? `<label class="field field-wide"><span>${label}</span><textarea name="report_${k}" class="long-text" rows="3" placeholder="请输入${label}"></textarea></label>`
+          : `<label class="field"><span>${label}</span><input type="text" name="report_${k}" placeholder="请输入${label}"></label>`).join('')}</div>
       <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="report-submit">上传并上报</button></div>`
         : '<span class="role-tag readonly">只读视图</span>'}
     </div>
@@ -1299,8 +1299,10 @@ function renderReview(root) {
         const unparsed = (res.fields?._unparsed || []).length
           ? `<div class="muted" style="font-size:12px;margin-top:10px">未识别文本：${esc(res.fields._unparsed.join(' / ').slice(0, 200))}（可手动补到下方字段）</div>` : '';
         box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4><div class="muted" style="font-size:12px;margin:0 0 10px">客资日期自动取上报时间（${esc((row.created_at || '').slice(0, 10))}），无需填写</div>${dup}
-          <div class="form-grid">${REPORT_FIELDS.map(([k, label]) =>
-            `<label class="field"><span>${label}</span><input type="text" name="lead_${k}" value="${esc(f[k] || '')}"></label>`).join('')}</div>${unparsed}</div>`;
+          <div class="form-grid">${REPORT_FIELDS.map(([k, label, type]) =>
+            type === 'textarea'
+              ? `<label class="field field-wide"><span>${label}</span><textarea name="lead_${k}" class="long-text" rows="3">${esc(f[k] || '')}</textarea></label>`
+              : `<label class="field"><span>${label}</span><input type="text" name="lead_${k}" value="${esc(f[k] || '')}"></label>`).join('')}</div>${unparsed}</div>`;
       }).catch(() => {});
     }
     $('#review-form').onsubmit = (e) => {
