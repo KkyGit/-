@@ -89,11 +89,12 @@ DEFAULT_SIGN_ORDERS = [
     ("郭总", "68w", "韦立杰"), ("李总", "73w", "钟成安"), ("林总(拼)", "120w", "李芳玲"),
     ("周总", "65.8w", "欧潇"),
 ]
+TODAY_STR = datetime.now().strftime("%Y-%m-%d")
 DEFAULT_VISITS = [
-    ("戴总", "09:30", "", "黄振栋"), ("罗总", "10:05", "", "韦立杰"), ("欧建华", "10:42", "", "谭韦业"),
-    ("马洪波", "11:15", "", "华坚达"), ("阮腾清", "13:20", "", "潘才宇"), ("王学奎", "14:10", "", "韦立杰"),
-    ("章总", "14:48", "", "韦立杰"), ("严总", "15:30", "", "黄振栋"), ("黄小姐", "16:12", "", "廖李"),
-    ("郭总", "17:05", "", "韦立杰"),
+    ("戴总", TODAY_STR, "", "黄振栋"), ("罗总", TODAY_STR, "", "韦立杰"), ("欧建华", TODAY_STR, "", "谭韦业"),
+    ("马洪波", TODAY_STR, "", "华坚达"), ("阮腾清", TODAY_STR, "", "潘才宇"), ("王学奎", TODAY_STR, "", "韦立杰"),
+    ("章总", TODAY_STR, "", "韦立杰"), ("严总", TODAY_STR, "", "黄振栋"), ("黄小姐", TODAY_STR, "", "廖李"),
+    ("郭总", TODAY_STR, "", "韦立杰"),
 ]
 SCREEN_LIST_CONFIG = {
     "screen-signs": {
@@ -773,6 +774,11 @@ def init_schema(conn):
     visit_cols = table_columns(conn, "screen_visits")
     if "source" not in visit_cols:
         conn.execute("ALTER TABLE screen_visits ADD COLUMN source VARCHAR(191) NOT NULL DEFAULT ''")
+    # 把旧版「HH:MM」到访时间一次性转成当日日期（YYYY-MM-DD）
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    for r in conn.execute("SELECT id, visit_time FROM screen_visits").fetchall():
+        if re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", str(r["visit_time"] or "").strip()):
+            conn.execute("UPDATE screen_visits SET visit_time=? WHERE id=?", (today_str, r["id"]))
     # 首次运行把原大屏底部的静态签单 / 到访示例迁入数据库，之后完全由后台维护
     for root, defaults in (("screen-signs", DEFAULT_SIGN_ORDERS), ("screen-visits", DEFAULT_VISITS)):
         cfg = SCREEN_LIST_CONFIG[root]
