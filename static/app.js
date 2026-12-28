@@ -1367,7 +1367,7 @@ function renderLeads(root) {
       <th style="width:100px">日期</th><th style="width:140px">联系方式</th><th style="width:80px">来源</th>
       <th style="width:110px">uid</th><th style="width:80px">截流人</th><th style="width:55px">性别</th>
       <th style="width:80px">地区</th><th>客户情况</th><th style="width:80px">对接人</th>
-      <th style="width:140px">操作</th>
+      <th style="width:150px">备注</th><th style="width:140px">操作</th>
     </tr></thead><tbody>
       ${res.rows.map(r => `<tr data-id="${r.id}">
         <td class="num muted">${esc(r.lead_date || '—')}</td>
@@ -1377,10 +1377,11 @@ function renderLeads(root) {
         <td>${esc(r.interceptor || '—')}</td>
         <td>${esc(r.gender || '—')}</td>
         <td>${esc(r.ip_region || '—')}</td>
-        <td><div class="remark-preview" title="${esc(r.situation || '')}">${esc(r.situation || '—')}</div>${r.remark ? `<div class="muted remark-preview" style="font-size:12px;margin-top:3px">备注：${esc(r.remark)}</div>` : ''}</td>
+        <td><div class="remark-preview" title="${esc(r.situation || '')}">${esc(r.situation || '—')}</div></td>
         <td>${esc(r.dock_person || '—')}</td>
+        <td><div class="remark-preview" title="${esc(r.remark || '')}">${esc(r.remark || '—')}</div></td>
         <td class="actions"><button class="link-btn" data-detail="${r.id}">详情</button><button class="link-btn" data-edit="${r.id}">编辑</button><button class="link-btn danger" data-del="${r.id}">删除</button></td>
-      </tr>`).join('') || '<tr><td colspan="10" class="empty">暂无客资信息</td></tr>'}
+      </tr>`).join('') || '<tr><td colspan="11" class="empty">暂无客资信息</td></tr>'}
       </tbody></table>`;
     renderPager(ts, res.total, loadLeads);
     $$('#lead-table [data-detail]').forEach(b => b.onclick = () => leadDetailModal(res.rows.find(x => x.id === +b.dataset.detail)));
