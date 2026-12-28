@@ -2,7 +2,10 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VIEW_TITLES = {
-  'screen-manage': ['目标设置', '设置各小组今日目标'], devices: ['设备账号', '双卡槽设备与抖音账号'],
+  'screen-manage': ['目标设置', '设置各小组今日目标'],
+  'screen-signs': ['网络签单', '维护目标大屏底部的网络签单滚动表'],
+  'screen-visits': ['到访记录', '维护目标大屏底部的今日到访记录滚动表'],
+  devices: ['设备账号', '双卡槽设备与抖音账号'],
   sims: ['手机卡', 'SIM 卡与使用状态'], wechats: ['微信号', '微信账号登记'],
   notes: ['备注日志', '设备与卡务动态'], cancelled: ['注销卡', '已注销号码'],
   reports: ['客资上报', '单据截图与凭证上传'], review: ['客资列表', '全部客资上报审核'],
@@ -18,6 +21,7 @@ const PERM_NAMES = {
   notes: '备注日志', cancelled: '注销卡', options: '选项字典',
   reports: '客资上报', review: '客资列表', leads: '客资信息', lookup: '客资查询',
   employees: '人员管理', logs: '操作日志', users: '账号管理', trash: '回收站',
+  screen_signs: '网络签单', screen_visits: '到访记录',
 };
 const REPORT_FIELDS = [
   ['contact', '联系方式', 'text'], ['uid', 'UID', 'text'], ['source', '来源', 'text'],
@@ -138,7 +142,7 @@ function statusClass(v) {
   return 'b-info';
 }
 function can(key, level = 'view') {
-  const p = state.user?.permissions?.[key];
+  const p = state.user?.permissions?.[String(key).replace(/-/g, '_')];
   return !!p && p !== 'none' && (level !== 'edit' || p === 'edit');
 }
 function canAnyEdit() {
@@ -516,7 +520,10 @@ function renderView(name) {
   root.innerHTML = '';
   closePopover();
   const fn = {
-    'screen-manage': renderScreenManage, devices: renderDevices, sims: renderSims,
+    'screen-manage': renderScreenManage,
+    'screen-signs': (root) => renderScreenList(root, 'screen-signs'),
+    'screen-visits': (root) => renderScreenList(root, 'screen-visits'),
+    devices: renderDevices, sims: renderSims,
     wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
     reports: renderReports, review: renderReview, leads: renderLeads, lookup: renderLookup,
     employees: renderEmployees, options: renderOptions, logs: renderLogs, users: renderUsers,
@@ -552,6 +559,105 @@ async function renderScreenManage(root) {
       renderScreenManage(root);
     });
   });
+}
+
+/* ---------------- screen sign orders / visits ---------------- */
+const SCREEN_LIST_META = {
+  'screen-signs': {
+    label: '网络签单',
+    fields: [['customer', '客户'], ['amount', '签单金额'], ['owner', '签单人']],
+    tip: '每行一条，逗号或 Tab 分隔：客户, 签单金额, 签单人（如：戴总, 58.8w, 黄振栋）',
+  },
+  'screen-visits': {
+    label: '到访记录',
+    fields: [['customer', '客户'], ['visit_time', '到访时间'], ['receiver', '接待人']],
+    tip: '每行一条，逗号或 Tab 分隔：客户, 到访时间, 接待人（如：戴总, 09:30, 黄振栋）',
+  },
+};
+async function renderScreenList(root, type) {
+  const meta = SCREEN_LIST_META[type];
+  const editable = can(type, 'edit');
+  const dis = editable ? '' : ' disabled';
+  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
+  let d;
+  try { d = await api(type); } catch (e) { root.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
+  const rows = d.rows || [];
+  root.innerHTML = `<div class="card">
+      <div class="card-head"><h3>大屏栏目设置</h3><small>保存后目标大屏 10 秒内自动同步，也可点「↻ 刷新」立即生效</small></div>
+      <div class="card-body">
+        <div style="display:flex;gap:8px;align-items:center;max-width:640px">
+          <input id="sl-title" value="${esc(d.title)}" placeholder="大屏栏目标题"${dis}>
+          <button type="button" class="btn btn-primary" id="sl-title-save"${dis}>保存标题</button>
+        </div>
+        <div style="margin-top:16px;max-width:900px">
+          <label class="field"><span>批量粘贴覆盖（每行一条，逗号或 Tab 分隔）</span>
+            <textarea id="sl-bulk" class="long-text" rows="6" placeholder="${esc(meta.tip)}"${dis}></textarea></label>
+          <div style="margin-top:10px">
+            <button type="button" class="btn btn-outline" id="sl-bulk-save"${dis}>批量覆盖全部 ${esc(meta.label)}</button>
+            <span class="muted" style="font-size:12px;margin-left:10px">将替换当前 ${rows.length} 条数据</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>${esc(meta.label)}（共 ${rows.length} 条）</h3>
+        ${editable ? '<button type="button" class="btn btn-primary" id="sl-add">+ 新增一条</button>' : ''}</div>
+      <div class="card-body">${rows.length ? `<table><thead><tr><th style="width:70px">序号</th>
+        ${meta.fields.map(f => `<th>${esc(f[1])}</th>`).join('')}
+        <th style="width:90px">排序</th>${editable ? '<th style="width:140px">操作</th>' : ''}</tr></thead><tbody>
+        ${rows.map((r, i) => `<tr><td class="muted">${String(i + 1).padStart(2, '0')}</td>
+          ${meta.fields.map(f => `<td>${esc(r[f[0]] || '—')}</td>`).join('')}
+          <td class="muted">${r.sort_order ?? i}</td>
+          ${editable ? `<td><button type="button" class="link-btn" data-edit="${r.id}">编辑</button>
+            <button type="button" class="link-btn danger" data-del="${r.id}">删除</button></td>` : ''}</tr>`).join('')}
+        </tbody></table>` : '<div class="empty">暂无数据，可点「+ 新增一条」或在上方批量粘贴</div>'}</div>
+    </div>`;
+
+  function formFields(row) {
+    return [{ title: '基本信息', fields: [
+      ...meta.fields.map(([k, lb]) => ({ name: k, label: lb, value: row ? row[k] : '', required: true })),
+      { name: 'sort_order', label: '排序（小的在前）', value: row ? (row.sort_order ?? 0) : rows.length, type: 'number' },
+    ] }];
+  }
+  function saveRow(row) {
+    openForm((row ? '编辑' : '新增') + meta.label, formFields(row), async (data) => {
+      await api(row ? type + '/' + row.id : type, { method: 'POST', body: JSON.stringify(data) });
+      toast((row ? '已保存' : '已新增') + meta.label, 'ok');
+      renderScreenList(root, type);
+    });
+  }
+  if (editable) {
+    $('#sl-title-save').onclick = () => withBusy($('#sl-title-save'), '保存中…', async () => {
+      const title = $('#sl-title').value.trim();
+      if (!title) return toast('栏目标题不能为空', 'err');
+      try { await api(type + '/title', { method: 'POST', body: JSON.stringify({ title }) });
+        toast('大屏标题已保存', 'ok'); renderScreenList(root, type);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    $('#sl-bulk-save').onclick = () => confirmDelete(
+      `批量覆盖会替换当前全部 ${rows.length} 条「${meta.label}」，确定继续？`,
+      async () => {
+        const text = $('#sl-bulk').value.trim();
+        if (!text) return toast('请先粘贴要导入的数据', 'err');
+        const res = await api(type + '/bulk', { method: 'POST', body: JSON.stringify({ text }) });
+        toast('已导入 ' + res.count + ' 条' + meta.label, 'ok');
+        renderScreenList(root, type);
+      },
+      '每行格式：' + meta.tip);
+    $('#sl-add').onclick = () => saveRow(null);
+    $$('[data-edit]', root).forEach(b => b.onclick = () => {
+      const row = rows.find(r => String(r.id) === b.dataset.edit);
+      if (row) saveRow(row);
+    });
+    $$('[data-del]', root).forEach(b => b.onclick = () => {
+      const row = rows.find(r => String(r.id) === b.dataset.del);
+      if (!row) return;
+      confirmDelete(`确定删除「${row[meta.fields[0][0]]}」？`, async () => {
+        await api(type + '/' + row.id, { method: 'DELETE' });
+        toast('已删除', 'ok'); renderScreenList(root, type);
+      }, '删除后目标大屏将不再显示该条记录。');
+    });
+  }
 }
 
 /* ---------------- shared table helpers ---------------- */
@@ -1785,6 +1891,10 @@ function renderLogs(root) {
 
 /* ---------------- organization tree & menu-tree authorization ---------------- */
 const MENU_TREE = [
+  { label: '大屏', icon: '▣', children: [
+    { key: 'screen_signs', label: '网络签单', icon: '¥' },
+    { key: 'screen_visits', label: '到访记录', icon: '☷' },
+  ] },
   { label: '业务数据', icon: '▣', children: [
     { key: 'devices', label: '设备账号', icon: '▣' },
     { key: 'sims', label: '手机卡', icon: '▤' },

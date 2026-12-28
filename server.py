@@ -57,6 +57,7 @@ PERM_NAMES = {
     "notes": "备注日志", "cancelled": "注销卡", "options": "选项字典",
     "reports": "客资上报", "review": "客资列表", "leads": "客资信息", "lookup": "客资查询",
     "employees": "人员管理", "departments": "部门管理", "logs": "操作日志", "users": "账号管理",
+    "screen_signs": "网络签单", "screen_visits": "到访记录",
 }
 # 支持软删除的业务台账：表名 -> (显示名称, 回收站摘要字段)
 TRASH_TABLES = {
@@ -79,6 +80,32 @@ DEFAULT_ROLES = {
         "devices": "view", "sims": "view", "wechats": "view",
         "notes": "view", "cancelled": "view", "reports": "view", "review": "none", "leads": "none", "lookup": "none", "employees": "none", "departments": "none",
     }),
+}
+
+DEFAULT_SIGN_ORDERS = [
+    ("戴总", "58.8w", "黄振栋"), ("罗总", "66w", "韦立杰"), ("欧建华", "70w", "谭韦业"),
+    ("马洪波", "73.8w", "华坚达"), ("阮腾清", "70w", "潘才宇"), ("王学奎", "78w", "韦立杰"),
+    ("章总", "70w", "韦立杰"), ("严总", "66.8w", "黄振栋"), ("黄小姐", "68w", "廖李"),
+    ("郭总", "68w", "韦立杰"), ("李总", "73w", "钟成安"), ("林总(拼)", "120w", "李芳玲"),
+    ("周总", "65.8w", "欧潇"),
+]
+DEFAULT_VISITS = [
+    ("戴总", "09:30", "黄振栋"), ("罗总", "10:05", "韦立杰"), ("欧建华", "10:42", "谭韦业"),
+    ("马洪波", "11:15", "华坚达"), ("阮腾清", "13:20", "潘才宇"), ("王学奎", "14:10", "韦立杰"),
+    ("章总", "14:48", "韦立杰"), ("严总", "15:30", "黄振栋"), ("黄小姐", "16:12", "廖李"),
+    ("郭总", "17:05", "韦立杰"),
+]
+SCREEN_LIST_CONFIG = {
+    "screen-signs": {
+        "table": "screen_sign_orders", "perm": "screen_signs", "label": "网络签单",
+        "title_key": "screen_sign_title", "default_title": "2026年网络签单",
+        "fields": (("customer", "客户", 191), ("amount", "签单金额", 64), ("owner", "签单人", 191)),
+    },
+    "screen-visits": {
+        "table": "screen_visits", "perm": "screen_visits", "label": "到访记录",
+        "title_key": "screen_visit_title", "default_title": "今日到访记录",
+        "fields": (("customer", "客户", 191), ("visit_time", "到访时间", 64), ("receiver", "接待人", 191)),
+    },
 }
 
 
@@ -670,6 +697,24 @@ def init_schema(conn):
         updated_at VARCHAR(32) NOT NULL,
         UNIQUE(dept_id, target_date)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS screen_sign_orders (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        customer VARCHAR(191) NOT NULL DEFAULT '',
+        amount VARCHAR(64) NOT NULL DEFAULT '',
+        owner VARCHAR(191) NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    CREATE TABLE IF NOT EXISTS screen_visits (
+        id INTEGER PRIMARY KEY AUTO_INCREMENT,
+        customer VARCHAR(191) NOT NULL DEFAULT '',
+        visit_time VARCHAR(64) NOT NULL DEFAULT '',
+        receiver VARCHAR(191) NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS options (
         id INTEGER PRIMARY KEY AUTO_INCREMENT,
         category VARCHAR(191) NOT NULL, value VARCHAR(191) NOT NULL,
@@ -723,6 +768,19 @@ def init_schema(conn):
     ensure_index(conn, "idx_employees_dept", "employees", "dept_id")
     ensure_index(conn, "idx_departments_parent", "departments", "parent_id")
     ensure_index(conn, "idx_departments_code", "departments", "code")
+    # 首次运行把原大屏底部的静态签单 / 到访示例迁入数据库，之后完全由后台维护
+    for root, defaults in (("screen-signs", DEFAULT_SIGN_ORDERS), ("screen-visits", DEFAULT_VISITS)):
+        cfg = SCREEN_LIST_CONFIG[root]
+        tbl = cfg["table"]
+        if not conn.execute("SELECT 1 FROM %s LIMIT 1" % tbl).fetchone():
+            t = now()
+            for i, vals in enumerate(defaults):
+                cols = ", ".join(f[0] for f in cfg["fields"]) + ", sort_order, created_at, updated_at"
+                marks = ", ".join(["?"] * (len(cfg["fields"]) + 3))
+                conn.execute("INSERT INTO %s(%s) VALUES(%s)" % (tbl, cols, marks),
+                             tuple(vals) + (i, t, t))
+        if not conn.execute("SELECT 1 FROM sys_meta WHERE k=?", (cfg["title_key"],)).fetchone():
+            conn.execute("INSERT INTO sys_meta(k,v) VALUES(?,?)", (cfg["title_key"], cfg["default_title"]))
     admin_cols = table_columns(conn, "admins")
     if "employee_id" not in admin_cols:
         conn.execute("ALTER TABLE admins ADD COLUMN employee_id INTEGER")
@@ -1101,6 +1159,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and sub == "target":
                 return self.set_screen_target(conn, admin)
             raise APIError(405, "方法不允许")
+        if root in SCREEN_LIST_CONFIG:
+            cfg = SCREEN_LIST_CONFIG[root]
+            self.require_perm(admin, cfg["perm"], "view" if method == "GET" else "edit")
+            return self.screen_list_api(conn, method, admin, root, sub)
         if root == "options":
             if method == "GET":
                 return self.send_json({"ok": True, "options": self.get_options(conn)})
@@ -1908,6 +1970,18 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     # ---------- 目标大屏 ----------
+    def screen_list_rows(self, conn, root):
+        cfg = SCREEN_LIST_CONFIG[root]
+        cols = ", ".join(f[0] for f in cfg["fields"])
+        return [dict(id=r["id"], sort_order=r["sort_order"],
+                     **{f[0]: r[f[0]] for f in cfg["fields"]})
+                for r in conn.execute("SELECT id, sort_order, %s FROM %s ORDER BY sort_order, id" % (cols, cfg["table"])).fetchall()]
+
+    def screen_list_title(self, conn, root):
+        cfg = SCREEN_LIST_CONFIG[root]
+        row = conn.execute("SELECT v FROM sys_meta WHERE k=?", (cfg["title_key"],)).fetchone()
+        return (row["v"] if row and row["v"] else cfg["default_title"])
+
     def screen_data(self, conn, admin):
         today = datetime.now().strftime("%Y-%m-%d")
         accounts = {r["employee_id"]: r["username"] for r in conn.execute(
@@ -1949,6 +2023,10 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "date": today, "groups": groups,
                 "total_target": total_target, "total_completed": total_completed,
                 "rate": round(total_completed / total_target * 100, 1) if total_target else 0,
+                "sign_title": self.screen_list_title(conn, "screen-signs"),
+                "visit_title": self.screen_list_title(conn, "screen-visits"),
+                "sign_orders": self.screen_list_rows(conn, "screen-signs"),
+                "visits": self.screen_list_rows(conn, "screen-visits"),
                 "user": {"username": admin["username"], "name": admin.get("employee_name", ""),
                          "is_super": admin["is_super"]}}
 
@@ -1979,6 +2057,96 @@ class Handler(BaseHTTPRequestHandler):
               "%s · 目标 %s" % (dept["name"], target))
         conn.commit()
         return self.send_json({"ok": True})
+
+    def screen_list_api(self, conn, method, admin, root, sub):
+        cfg = SCREEN_LIST_CONFIG[root]
+        tbl, label = cfg["table"], cfg["label"]
+        fields = cfg["fields"]
+
+        def row_values(body):
+            vals = {}
+            for key, _, lim in fields:
+                vals[key] = self.clean(body.get(key, ""), lim)
+            try:
+                vals["sort_order"] = int(body.get("sort_order") or 0)
+            except (TypeError, ValueError):
+                vals["sort_order"] = 0
+            return vals
+
+        if method == "GET" and not sub:
+            return self.send_json({"ok": True, "rows": self.screen_list_rows(conn, root),
+                                   "title": self.screen_list_title(conn, root),
+                                   "fields": [{"key": k, "label": lb} for k, lb, _ in fields]})
+        if method == "POST" and not sub:
+            body = self.read_json()
+            vals = row_values(body)
+            if not vals[fields[0][0]]:
+                raise APIError(400, "请填写%s" % fields[0][1])
+            cols = ", ".join(list(vals.keys()) + ["created_at", "updated_at"])
+            marks = ", ".join(["?"] * (len(vals) + 2))
+            t = now()
+            conn.execute("INSERT INTO %s(%s) VALUES(%s)" % (tbl, cols, marks),
+                         tuple(vals.values()) + (t, t))
+            audit(conn, admin["username"], "新增" + label, "目标大屏", "",
+                  " · ".join("%s:%s" % (lb, vals[k]) for k, lb, _ in fields))
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "POST" and sub in ("title", "bulk"):
+            body = self.read_json()
+            if sub == "title":
+                title = self.clean(body.get("title", ""), 100)
+                if not title:
+                    raise APIError(400, "标题不能为空")
+                conn.execute("REPLACE INTO sys_meta(k,v) VALUES(?,?)", (cfg["title_key"], title))
+                audit(conn, admin["username"], "修改大屏标题", "目标大屏", "", title)
+                conn.commit()
+                return self.send_json({"ok": True, "title": title})
+            text = str(body.get("text") or "")
+            rows = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in re.split(r"\t|[,，]| {2,}", line)]
+                if parts and parts[0] in ("序号", "客户", "编号"):
+                    continue
+                vals = (parts + [""] * len(fields))[:len(fields)]
+                if not vals[0]:
+                    continue
+                rows.append([self.clean(v, lim) for v, (_, _, lim) in zip(vals, fields)])
+            if not rows:
+                raise APIError(400, "没有解析到有效数据，请按每行「客户, 金额/时间, 签单人/接待人」粘贴")
+            t = now()
+            conn.execute("DELETE FROM %s" % tbl)
+            for i, vals in enumerate(rows):
+                cols = ", ".join(f[0] for f in fields) + ", sort_order, created_at, updated_at"
+                marks = ", ".join(["?"] * (len(fields) + 3))
+                conn.execute("INSERT INTO %s(%s) VALUES(%s)" % (tbl, cols, marks),
+                             tuple(vals) + (i, t, t))
+            audit(conn, admin["username"], "批量覆盖" + label, "目标大屏", "", "共 %d 条" % len(rows))
+            conn.commit()
+            return self.send_json({"ok": True, "count": len(rows)})
+        if sub and re.fullmatch(r"\d+", sub):
+            rid = int(sub)
+            if not conn.execute("SELECT 1 FROM %s WHERE id=?" % tbl, (rid,)).fetchone():
+                raise APIError(404, "记录不存在")
+            if method == "POST":
+                vals = row_values(self.read_json())
+                if not vals[fields[0][0]]:
+                    raise APIError(400, "请填写%s" % fields[0][1])
+                sets = ", ".join("%s=?" % k for k in vals) + ", updated_at=?"
+                conn.execute("UPDATE %s SET %s WHERE id=?" % (tbl, sets),
+                             tuple(vals.values()) + (now(), rid))
+                audit(conn, admin["username"], "编辑" + label, "目标大屏", rid,
+                      " · ".join("%s:%s" % (lb, vals[k]) for k, lb, _ in fields))
+                conn.commit()
+                return self.send_json({"ok": True})
+            if method == "DELETE":
+                conn.execute("DELETE FROM %s WHERE id=?" % tbl, (rid,))
+                audit(conn, admin["username"], "删除" + label, "目标大屏", rid, "")
+                conn.commit()
+                return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
 
     # ---------- generic entity CRUD ----------
     CONFIG = {

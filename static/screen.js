@@ -21,53 +21,38 @@ async function api(path, opts = {}) {
   }
   return data;
 }
-const SIGN_ORDERS = [
-  ['戴总', '58.8w', '黄振栋'],
-  ['罗总', '66w', '韦立杰'],
-  ['欧建华', '70w', '谭韦业'],
-  ['马洪波', '73.8w', '华坚达'],
-  ['阮腾清', '70w', '潘才宇'],
-  ['王学奎', '78w', '韦立杰'],
-  ['章总', '70w', '韦立杰'],
-  ['严总', '66.8w', '黄振栋'],
-  ['黄小姐', '68w', '廖李'],
-  ['郭总', '68w', '韦立杰'],
-  ['李总', '73w', '钟成安'],
-  ['林总(拼)', '120w', '李芳玲'],
-  ['周总', '65.8w', '欧潇'],
-];
-function renderSignOrders() {
-  const total = SIGN_ORDERS.reduce((s, x) => s + parseFloat(x[1]), 0);
-  $('#sign-count').textContent = '共 ' + SIGN_ORDERS.length + ' 单';
+function renderSignOrders(data) {
+  const list = data.sign_orders || [];
+  $('#sign-title').textContent = data.sign_title || '2026年网络签单';
+  const total = list.reduce((s, x) => s + (parseFloat(String(x.amount || '').replace(/[^\d.]/g, '')) || 0), 0);
+  $('#sign-count').textContent = '共 ' + list.length + ' 单';
   $('#sign-total').innerHTML = '签单合计 <b>' + Number(total.toFixed(1)) + 'w</b>';
-  const rows = SIGN_ORDERS.map((x, i) => `<div class="sign-grid sign-row">
+  if (!list.length) {
+    $('#sign-track').innerHTML = '<div class="sign-row sign-empty">暂无签单数据，可在后台「网络签单」添加</div>';
+    return;
+  }
+  const rows = list.map((x, i) => `<div class="sign-grid sign-row">
     <span class="sign-no">${String(i + 1).padStart(2, '0')}</span>
-    <span class="sign-customer">${esc(x[0])}</span>
-    <span class="sign-amount">${esc(x[1])}</span>
-    <span class="sign-owner">${esc(x[2])}</span>
+    <span class="sign-customer">${esc(x.customer)}</span>
+    <span class="sign-amount">${esc(x.amount)}</span>
+    <span class="sign-owner">${esc(x.owner)}</span>
   </div>`).join('');
   $('#sign-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
 }
-const VISIT_RECORDS = [
-  ['戴总', '09:30', '黄振栋'],
-  ['罗总', '10:05', '韦立杰'],
-  ['欧建华', '10:42', '谭韦业'],
-  ['马洪波', '11:15', '华坚达'],
-  ['阮腾清', '13:20', '潘才宇'],
-  ['王学奎', '14:10', '韦立杰'],
-  ['章总', '14:48', '韦立杰'],
-  ['严总', '15:30', '黄振栋'],
-  ['黄小姐', '16:12', '廖李'],
-  ['郭总', '17:05', '韦立杰'],
-];
-function renderVisitRecords() {
-  $('#visit-count').textContent = '共 ' + VISIT_RECORDS.length + ' 批';
-  $('#visit-total').textContent = '模拟数据';
-  const rows = VISIT_RECORDS.map((x, i) => `<div class="sign-grid sign-row">
+function renderVisitRecords(data) {
+  const list = data.visits || [];
+  $('#visit-title').textContent = data.visit_title || '今日到访记录';
+  $('#visit-count').textContent = '共 ' + list.length + ' 批';
+  $('#visit-total').textContent = '';
+  if (!list.length) {
+    $('#visit-track').innerHTML = '<div class="sign-row sign-empty">暂无到访数据，可在后台「到访记录」添加</div>';
+    return;
+  }
+  const rows = list.map((x, i) => `<div class="sign-grid sign-row">
     <span class="sign-no">${String(i + 1).padStart(2, '0')}</span>
-    <span class="sign-customer">${esc(x[0])}</span>
-    <span class="visit-time">${esc(x[1])}</span>
-    <span class="sign-owner">${esc(x[2])}</span>
+    <span class="sign-customer">${esc(x.customer)}</span>
+    <span class="visit-time">${esc(x.visit_time)}</span>
+    <span class="sign-owner">${esc(x.receiver)}</span>
   </div>`).join('');
   $('#visit-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
 }
@@ -115,6 +100,8 @@ function render(data) {
   if (bumps.length) setTimeout(() => {
     bumps.forEach(id => { const el = $('[data-score="' + id + '"]'); if (el) el.classList.remove('bump'); });
   }, 1000);
+  renderSignOrders(data);
+  renderVisitRecords(data);
   $('#updated').textContent = '最近更新 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 function $$(s) { return Array.from(document.querySelectorAll(s)); }
@@ -169,8 +156,6 @@ function tickClock() {
   $('#clock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 tickClock();
-renderSignOrders();
-renderVisitRecords();
 setInterval(tickClock, 1000);
 load();
 setInterval(load, 10000);

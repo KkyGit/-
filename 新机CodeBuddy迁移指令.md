@@ -122,7 +122,7 @@ Get-Content -Encoding UTF8 data/account_admin.sql | mysql -h127.0.0.1 -P3306 -ua
 
 ### 7. 核对导入结果
 
-必须看到 **20 张表**，且行数与旧机一致：
+必须看到 **22 张表**，且行数与旧机一致：
 
 ```bash
 mysql -h127.0.0.1 -P3306 -uaccount_admin -p'123456' account_admin -e "
@@ -133,11 +133,13 @@ SELECT (SELECT COUNT(*) FROM devices) AS devices,
        (SELECT COUNT(*) FROM leads) AS leads,
        (SELECT COUNT(*) FROM admins) AS admins,
        (SELECT COUNT(*) FROM employees) AS employees,
-       (SELECT COUNT(*) FROM departments) AS departments;
+       (SELECT COUNT(*) FROM departments) AS departments,
+       (SELECT COUNT(*) FROM screen_sign_orders) AS screen_sign_orders,
+       (SELECT COUNT(*) FROM screen_visits) AS screen_visits;
 "
 ```
 
-参考基线：devices 155、sims 272、wechats 24、leads 2903、admins 13、employees 12、departments 6。若表数不对或为空，检查是否导错成 `test_db` 或导入失败。
+参考基线：devices 155、sims 272、wechats 24、leads 2903、admins 13、employees 12、departments 6、screen_sign_orders 13、screen_visits 10。若表数不对或为空，检查是否导错成 `test_db` 或导入失败。
 
 ### 8. 启动后台服务
 
@@ -167,6 +169,7 @@ python3 server.py --host 0.0.0.0 --port 8000
 9. 打开 `http://<新机IP>:8000/screen`（或后台「大屏 → 目标大屏」）能看到 A/B/C 三组组长与 12 名组员；组长账号可设置本组今日目标，审核通过一条客资后对应组员完成数 +1
 10. 「客资上报」为 6 个独立手填字段（联系方式 / UID / 来源 / 性别 / 地区 / 情况），「情况」为独占一行文本域，上报按钮与表单有间距；刷新页面先显示「加载中…」，不闪登录框
 11. 上报后超管在「客资列表」点「通过」：弹窗自动提取字段并预填，客资日期自动取上报时间、截流人自动取上传人姓名，确认后「客资信息」新增一条；点「分派」填写对接人后，已同步客资的「对接人」字段同步更新
+12. 「大屏 → 网络签单 / 到访记录」可编辑标题、增删改与批量覆盖，保存后 `/screen` 底部两块滚动表同步更新（当前 13 条签单、10 批到访）
 
 ## 禁止事项
 
