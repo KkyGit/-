@@ -65,8 +65,6 @@
     .sign-row-head { flex-shrink: 0; background: rgba(59,130,246,.14); color: #93c5fd; font-size: 12px; font-weight: 650; letter-spacing: 1px; border-radius: 8px 8px 0 0; border-bottom: 1px solid rgba(96,165,250,.22); margin-top: 4px; }
     .sign-viewport { flex: 1 1 auto; min-height: 0; overflow: hidden; position: relative; margin-top: 2px; }
     .sign-viewport::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 42px; background: linear-gradient(transparent, rgba(12,26,52,.92)); pointer-events: none; }
-    .sign-track { animation: signScroll 32s linear infinite; }
-    .visit-track { animation: signScroll 26s linear infinite; }
     .sign-viewport:hover .sign-track { animation-play-state: paused; }
     @keyframes signScroll { from { transform: translateY(0); } to { transform: translateY(-50%); } }
     .sign-row:not(.sign-row-head):nth-child(even) { background: rgba(15,32,62,.45); }

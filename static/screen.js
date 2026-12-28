@@ -21,6 +21,31 @@ async function api(path, opts = {}) {
   }
   return data;
 }
+function layoutScroll(track, pxPerSec = 26) {
+  if (!track) return;
+  track.style.animation = 'none';
+  track.style.transform = 'translateY(0)';
+  const first = track.firstElementChild;
+  const viewport = track.parentElement;
+  if (!first || !viewport) return;
+  const contentH = first.getBoundingClientRect().height;
+  const viewH = viewport.clientHeight;
+  if (contentH > viewH + 2) {
+    while (track.children.length < 2) track.appendChild(first.cloneNode(true));
+    while (track.children.length > 2) track.removeChild(track.lastElementChild);
+    const dur = Math.max(10, Math.round(contentH / pxPerSec));
+    track.style.animation = `signScroll ${dur}s linear infinite`;
+  } else {
+    while (track.children.length > 1) track.removeChild(track.lastElementChild);
+  }
+}
+function setTrackRows(trackId, html, pxPerSec) {
+  const track = $('#' + trackId);
+  if (track.dataset.sig === html) return;
+  track.dataset.sig = html;
+  track.innerHTML = html;
+  layoutScroll(track, pxPerSec);
+}
 function renderSignOrders(data) {
   const list = data.sign_orders || [];
   $('#sign-title').textContent = data.sign_title || '2026年网络签单';
@@ -28,7 +53,7 @@ function renderSignOrders(data) {
   $('#sign-count').textContent = '共 ' + list.length + ' 单';
   $('#sign-total').innerHTML = '签单合计 <b>' + Number(total.toFixed(1)) + 'w</b>';
   if (!list.length) {
-    $('#sign-track').innerHTML = '<div class="sign-row sign-empty">暂无签单数据，可在后台「网络签单」添加</div>';
+    setTrackRows('sign-track', '<div class="sign-row sign-empty">暂无签单数据，可在后台「网络签单」添加</div>');
     return;
   }
   const rows = list.map((x, i) => `<div class="sign-grid sign-row">
@@ -38,7 +63,7 @@ function renderSignOrders(data) {
     <span>${esc(x.source)}</span>
     <span class="sign-owner">${esc(x.owner)}</span>
   </div>`).join('');
-  $('#sign-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
+  setTrackRows('sign-track', '<div>' + rows + '</div>', 26);
 }
 function renderVisitRecords(data) {
   const list = data.visits || [];
@@ -46,7 +71,7 @@ function renderVisitRecords(data) {
   $('#visit-count').textContent = '共 ' + list.length + ' 批';
   $('#visit-total').textContent = '';
   if (!list.length) {
-    $('#visit-track').innerHTML = '<div class="sign-row sign-empty">暂无到访数据，可在后台「到访记录」添加</div>';
+    setTrackRows('visit-track', '<div class="sign-row sign-empty">暂无到访数据，可在后台「到访记录」添加</div>');
     return;
   }
   const rows = list.map((x, i) => `<div class="sign-grid sign-row">
@@ -56,8 +81,16 @@ function renderVisitRecords(data) {
     <span>${esc(x.source)}</span>
     <span class="sign-owner">${esc(x.receiver)}</span>
   </div>`).join('');
-  $('#visit-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
+  setTrackRows('visit-track', '<div>' + rows + '</div>', 26);
 }
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    layoutScroll($('#sign-track'), 26);
+    layoutScroll($('#visit-track'), 26);
+  }, 150);
+});
 let lastScores = {};
 let editingGroup = null;
 function render(data) {
