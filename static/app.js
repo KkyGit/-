@@ -2233,7 +2233,7 @@ async function renderMailConfig(root) {
           <input id="mt-recip" placeholder="测试收件邮箱（留空发给全部收件人）" style="width:280px">
           <button type="button" class="btn btn-primary" id="mt-send">发送大屏截图</button>
         </div>
-        <div class="muted" style="font-size:12px;margin-top:10px">上次定时发送：${esc(d.last_sent || '尚未发送')}</div>
+        <div class="muted" style="font-size:12px;margin-top:10px">上次定时发送：${esc(d.last_sent || '尚未发送')}${d.test_result ? ' · 上次测试：' + esc(d.test_result.at) + ' ' + (d.test_result.ok ? '成功' : '失败：' + d.test_result.error) : ''}</div>
         <div id="mt-log" class="muted" style="font-size:12px;white-space:pre-wrap;line-height:1.7;margin-top:10px">${esc((d.log || []).slice(-6).join('\n'))}</div>
       </div>
     </div>`;
@@ -2300,8 +2300,8 @@ async function renderMailConfig(root) {
         method: 'POST',
         body: JSON.stringify({ sender: $('#mt-account').value, recipient: $('#mt-recip').value.trim() }),
       });
-      toast('已发送截图至 ' + res.to.join('、'), 'ok');
-      renderMailConfig(root);
+      toast('测试请求已提交，约 5 秒内发送，详见下方日志', 'ok');
+      setTimeout(() => renderMailConfig(root), 4000);
     } catch (ex) { toast(ex.message, 'err'); }
   });
 }

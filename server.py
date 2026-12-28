@@ -1831,7 +1831,14 @@ class Handler(BaseHTTPRequestHandler):
             if mail_mod.LOG_FILE.exists():
                 lines = mail_mod.LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
             last = mail_mod.LAST_FILE.read_text(encoding="utf-8").strip() if mail_mod.LAST_FILE.exists() else ""
-            return self.send_json({"ok": True, "config": masked, "last_sent": last, "log": lines})
+            test_res = None
+            if mail_mod.TEST_RES.exists():
+                try:
+                    test_res = json.loads(mail_mod.TEST_RES.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            return self.send_json({"ok": True, "config": masked, "last_sent": last, "log": lines,
+                                   "test_result": test_res})
         if method == "POST" and not sub:
             body = self.read_json()
             old_codes = {a.get("sender"): a.get("auth_code", "") for a in cfg.get("accounts", [])}
@@ -1880,13 +1887,10 @@ class Handler(BaseHTTPRequestHandler):
             recips = [target] if target else cfg["recipients"]
             if not recips:
                 raise APIError(400, "请填写收件邮箱")
-            try:
-                n = mail_mod.run_once(cfg, recipients=recips, accounts=[acc], mark_sent=False)
-            except Exception as e:
-                raise APIError(400, "发送失败：" + str(e))
+            mail_mod.queue_test(recipient=target, sender=acc["sender"])
             audit(conn, admin["username"], "测试大屏邮件", "系统", "", "发件 %s → %s" % (acc["sender"], ", ".join(recips)))
             conn.commit()
-            return self.send_json({"ok": True, "sent": n, "from": acc["sender"], "to": recips})
+            return self.send_json({"ok": True, "queued": True, "from": acc["sender"], "to": recips})
         raise APIError(405, "方法不允许")
 
     def change_password(self, conn, admin):

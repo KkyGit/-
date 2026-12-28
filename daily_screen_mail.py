@@ -37,6 +37,8 @@ DATA = BASE / "data"
 CONFIG_FILE = DATA / "mail.json"
 LAST_FILE = DATA / "mail_last_sent.txt"
 LOG_FILE = DATA / "mail.log"
+TEST_REQ = DATA / "mail_test_request.json"
+TEST_RES = DATA / "mail_test_result.json"
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 DEFAULT_CONFIG = {
@@ -129,9 +131,25 @@ def take_screenshot(cfg, path):
             "--hide-scrollbars", "--window-size=1920,1080", "--virtual-time-budget=5000",
             "--screenshot=" + str(path), cfg["screen_url"],
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        err_file = os.path.join(profile, "chrome.log")
+        detail = ""
+        try:
+            with open(err_file, "wb") as err:
+                res = subprocess.run(cmd, stdout=err, stderr=subprocess.STDOUT, timeout=60)
+        except subprocess.TimeoutExpired:
+            try:
+                detail = open(err_file, encoding="utf-8", errors="replace").read()[-500:]
+            except Exception:
+                pass
+            (DATA / "chrome_last.log").write_text(detail, encoding="utf-8")
+            raise RuntimeError("大屏截图超时：" + (detail or "无输出"))
+        if res.returncode != 0 or not path.exists() or path.stat().st_size < 1000:
+            try:
+                detail = open(err_file, encoding="utf-8", errors="replace").read()[-500:]
+            except Exception:
+                pass
     if res.returncode != 0 or not path.exists() or path.stat().st_size < 1000:
-        raise RuntimeError("大屏截图失败：" + (res.stderr or res.stdout or "截图文件为空")[-500:])
+        raise RuntimeError("大屏截图失败：" + (detail or "截图文件为空"))
     return path
 
 
@@ -190,6 +208,34 @@ def run_once(cfg, recipients=None, accounts=None, mark_sent=True):
     return len(accounts) * len(targets)
 
 
+def queue_test(recipient="", sender=""):
+    """由后台写入一次性测试发送请求，由常驻脚本异步执行截图与发信。"""
+    if not DATA.exists():
+        DATA.mkdir(exist_ok=True)
+    tmp = TEST_REQ.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"recipient": recipient, "sender": sender}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(TEST_REQ)
+
+
+def process_test(cfg, req):
+    accounts = require_config(cfg)
+    sender = (req.get("sender") or "").strip()
+    acc = next((a for a in accounts if a["sender"] == sender), accounts[0])
+    recips = [req["recipient"]] if req.get("recipient") else cfg["recipients"]
+    try:
+        n = run_once(cfg, recipients=recips, accounts=[acc], mark_sent=False)
+        res = {"ok": True, "at": now_str(), "from": acc["sender"], "to": recips, "sent": n}
+        log("测试发送成功：%s → %s" % (acc["sender"], "、".join(recips)))
+    except Exception as e:
+        res = {"ok": False, "at": now_str(), "from": acc["sender"], "to": recips, "error": str(e)}
+        log("测试发送失败：%s" % e)
+    TEST_RES.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+
+
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def main():
     if "--now" in sys.argv:
         run_once(load_config())
@@ -199,6 +245,10 @@ def main():
         now = datetime.now()
         try:
             cfg = load_config()
+            if TEST_REQ.exists():
+                req = json.loads(TEST_REQ.read_text(encoding="utf-8"))
+                TEST_REQ.unlink()
+                process_test(cfg, req)
             if cfg.get("enabled", True):
                 hh, mm = (cfg.get("send_time") or "22:00").split(":")[:2]
                 target = int(hh) * 60 + int(mm)
@@ -208,7 +258,7 @@ def main():
                     log("已发送 %s 封大屏截图至 %s" % (n, "、".join(cfg["recipients"])))
         except Exception as e:
             log("发送失败：%s" % e)
-        time.sleep(30)
+        time.sleep(5)
 
 
 if __name__ == "__main__":
