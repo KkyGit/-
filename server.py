@@ -86,6 +86,74 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+LEAD_FIELD_ALIASES = {
+    "lead_date": ("日期", "时间", "录入日期", "lead_date"),
+    "contact": ("联系方式", "微信号", "微信", "手机号", "手机", "电话", "账号", "contact"),
+    "uid": ("抖音uid", "抖音号", "抖音id", "uid"),
+    "source": ("来源", "平台", "source"),
+    "interceptor": ("拦截人", "接待人", "interceptor"),
+    "gender": ("性别", "gender"),
+    "ip_region": ("ip属地", "属地", "地区", "ip_region"),
+    "situation": ("情况", "意向", "需求", "描述", "situation"),
+    "dock_person": ("对接人", "承接人", "dock_person"),
+    "status": ("状态", "status"),
+    "remark": ("备注", "remark"),
+}
+LEAD_FIELD_LIMITS = {
+    "lead_date": 64, "contact": 191, "uid": 191, "source": 255,
+    "interceptor": 255, "gender": 64, "ip_region": 255,
+    "situation": 2000, "dock_person": 255, "status": 255, "remark": 2000,
+}
+
+
+def extract_lead_fields(text):
+    """从上报备注文本中按「标签：值」提取客资字段，不依赖外部 LLM；返回字段与未识别片段。"""
+    out = {k: "" for k in LEAD_FIELD_ALIASES}
+    out["lead_date"] = datetime.now().strftime("%Y-%m-%d")
+    unparsed = []
+    pattern = r"(?<!\S)([^\s:：=]{1,12})\s*[:：=]\s*(.+?)(?=\s+[^\s:：=]{1,12}\s*[:：=]|$)"
+    for line in re.split(r"[\n\r;；]+", text or ""):
+        line = line.strip()
+        if not line:
+            continue
+        matches = list(re.finditer(pattern, line))
+        if not matches:
+            unparsed.append(line)
+            continue
+        pos = 0
+        for m in matches:
+            gap = line[pos:m.start()].strip()
+            if gap:
+                unparsed.append(gap)
+            part = m.group(0).strip()
+            key, val = m.group(1).strip().lower(), m.group(2).strip()
+            hit = None
+            for field, aliases in LEAD_FIELD_ALIASES.items():
+                if any(key == a.lower() or key.endswith(a.lower()) for a in aliases):
+                    hit = field
+                    break
+            if not hit:
+                unparsed.append(part)
+                pos = m.end()
+                continue
+            if hit == "lead_date":
+                dm = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", val)
+                if dm:
+                    out[hit] = "%s-%02d-%02d" % (dm.group(1), int(dm.group(2)), int(dm.group(3)))
+                else:
+                    unparsed.append(part)
+            elif hit == "gender":
+                out[hit] = "男" if "男" in val else ("女" if "女" in val else val[:10])
+            else:
+                out[hit] = (out[hit] + " " + val).strip() if out[hit] and hit == "remark" else val
+            pos = m.end()
+        tail = line[pos:].strip()
+        if tail:
+            unparsed.append(tail)
+    out["_unparsed"] = unparsed
+    return out
+
+
 def _json_default(o):
     if isinstance(o, decimal.Decimal):
         return int(o) if o == int(o) else float(o)
@@ -557,6 +625,7 @@ def init_schema(conn):
         ip_region VARCHAR(255) NOT NULL DEFAULT '', situation VARCHAR(2000) NOT NULL DEFAULT '',
         dock_person VARCHAR(255) NOT NULL DEFAULT '', status VARCHAR(255) NOT NULL DEFAULT '',
         remark VARCHAR(2000) NOT NULL DEFAULT '', created_by VARCHAR(191) NOT NULL DEFAULT '',
+        source_report_id INTEGER,
         created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     CREATE TABLE IF NOT EXISTS employees (
@@ -670,6 +739,10 @@ def init_schema(conn):
                      ("assigned_at", "VARCHAR(32) NOT NULL DEFAULT ''")):
         if col not in report_cols:
             conn.execute("ALTER TABLE reports ADD COLUMN %s %s" % (col, ddl))
+    lead_cols = table_columns(conn, "leads")
+    if "source_report_id" not in lead_cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN source_report_id INTEGER")
+    ensure_index(conn, "uq_leads_source_report", "leads", "source_report_id", unique=True)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     for r in conn.execute("SELECT id, code, permissions FROM roles").fetchall():
         try:
@@ -2174,8 +2247,41 @@ class Handler(BaseHTTPRequestHandler):
                 files = []
             self.soft_delete(conn, admin, "reports", int(sub), "客资上报",
                              row["remark"] or f"{len(files)}张图片")
+            self.unlink_lead_from_review(conn, admin, int(sub))
+            conn.commit()
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
+
+    def sync_lead_from_review(self, conn, admin, rid, lead_data):
+        """审核通过时把管理员确认后的客资字段同步到 leads，source_report_id 保证幂等。"""
+        fields = {k: self.clean(str(lead_data.get(k) or ""), lim)
+                  for k, lim in LEAD_FIELD_LIMITS.items()}
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", fields["lead_date"]):
+            fields["lead_date"] = datetime.now().strftime("%Y-%m-%d")
+        t = now()
+        existing = conn.execute("SELECT id FROM leads WHERE source_report_id=?", (rid,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE leads SET %s, deleted_at=NULL, deleted_by='', updated_at=? WHERE id=?" %
+                ",".join(k + "=?" for k in LEAD_FIELD_LIMITS),
+                tuple(fields[k] for k in LEAD_FIELD_LIMITS) + (t, existing["id"]))
+            lid = existing["id"]
+        else:
+            cols = list(LEAD_FIELD_LIMITS) + ["created_by", "source_report_id", "created_at", "updated_at"]
+            vals = tuple(fields[k] for k in LEAD_FIELD_LIMITS) + (admin["username"], rid, t, t)
+            lid = conn.execute(
+                "INSERT INTO leads(%s) VALUES(%s)" % (",".join(cols), ",".join(["?"] * len(cols))),
+                vals).lastrowid
+        audit(conn, admin["username"], "同步客资信息", "客资信息", lid, "审核报告 #%s" % rid)
+        return lid
+
+    def unlink_lead_from_review(self, conn, admin, rid):
+        row = conn.execute(
+            "SELECT id FROM leads WHERE source_report_id=? AND deleted_at IS NULL", (rid,)).fetchone()
+        if row:
+            conn.execute("UPDATE leads SET deleted_at=?, deleted_by=? WHERE id=?",
+                         (now(), admin["username"], row["id"]))
+            audit(conn, admin["username"], "删除", "客资信息", row["id"], "审核驳回联动 · 报告 #%s" % rid)
 
     def review_api(self, conn, method, admin, sub, sub2, q):
         if method == "GET" and not sub:
@@ -2195,6 +2301,31 @@ class Handler(BaseHTTPRequestHandler):
                     r["files"] = []
                 out.append(r)
             return self.send_json({"ok": True, "rows": out, "total": len(out)})
+        if method == "GET" and sub and sub2 == "parse":
+            row = conn.execute("SELECT * FROM reports WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
+            if not row:
+                raise APIError(404, "记录不存在")
+            fields = extract_lead_fields(row["remark"])
+            linked = conn.execute(
+                "SELECT id, contact, uid FROM leads WHERE source_report_id=? AND deleted_at IS NULL",
+                (int(sub),)).fetchone()
+            dup_count = 0
+            vals = [fields["contact"], fields["uid"]]
+            if any(vals):
+                where = ["deleted_at IS NULL", "(source_report_id IS NULL OR source_report_id<>?)"]
+                args = [int(sub)]
+                conds = []
+                for v in vals:
+                    if v:
+                        conds.append("contact=?")
+                        conds.append("uid=?")
+                        args += [v, v]
+                if conds:
+                    dup_count = conn.execute(
+                        "SELECT COUNT(*) FROM leads WHERE " + " AND ".join(where) +
+                        " AND (" + " OR ".join(conds) + ")", args).fetchone()[0]
+            return self.send_json({"ok": True, "fields": fields,
+                                   "linked": dict(linked) if linked else None, "dup_count": dup_count})
         if method == "POST" and sub and sub2 != "assign":
             row = conn.execute("SELECT * FROM reports WHERE id=? AND deleted_at IS NULL", (int(sub),)).fetchone()
             if not row:
@@ -2210,6 +2341,10 @@ class Handler(BaseHTTPRequestHandler):
                 (status, note, admin["username"], now(), int(sub)))
             audit(conn, admin["username"], "审核客资", "客资列表", sub,
                   f"{label}" + (" · " + note if note else ""))
+            if status == "approved" and isinstance(body.get("lead"), dict):
+                self.sync_lead_from_review(conn, admin, int(sub), body["lead"])
+            elif status == "rejected":
+                self.unlink_lead_from_review(conn, admin, int(sub))
             notify(conn, row["username"], "review_" + status,
                    "客资上报已" + label,
                    ("审核意见：" + note if note else "审核人：" + admin["username"]),

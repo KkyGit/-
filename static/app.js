@@ -1109,7 +1109,7 @@ function renderReports(root) {
         <div class="upload-tip"><span class="tip-desktop">点击选择图片，或将截图拖到这里（可一次选择多张）</span><span class="tip-mobile">点击拍照或从相册选择图片（可多选）</span></div>
         <div class="thumb-list" id="report-preview"></div>
       </div>
-      <label class="field" style="margin-top:14px"><span>备注</span><textarea id="report-remark" class="long-text" rows="3" placeholder="填写本次上报的说明或备注…"></textarea></label>
+      <label class="field" style="margin-top:14px"><span>备注（按「标签：值」填写，审核通过后自动提取到客资信息）</span><textarea id="report-remark" class="long-text" rows="4" placeholder="示例：&#10;日期：2026-12-27&#10;联系方式：wx123456&#10;UID：12345678&#10;来源：抖音&#10;性别：女&#10;地区：江苏&#10;情况：咨询代运营&#10;对接人：陈总"></textarea></label>
       <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="report-submit">上传并上报</button></div>`
         : '<span class="role-tag readonly">只读视图</span>'}
     </div>
@@ -1260,6 +1260,11 @@ function renderReview(root) {
     };
   }
 
+  const LEAD_LABELS = [
+    ['lead_date', '日期'], ['contact', '联系方式'], ['uid', 'UID'], ['source', '来源'],
+    ['interceptor', '拦截人'], ['gender', '性别'], ['ip_region', '地区'],
+    ['situation', '情况'], ['dock_person', '对接人'], ['status', '状态'], ['remark', '备注'],
+  ];
   function openReview(row, status) {
     const approve = status === 'approved';
     modal(`<div class="modal-head"><h3>${approve ? '审核通过' : '审核驳回'} · ${esc(row.username)} 的上报</h3><button class="icon-btn" data-close>×</button></div>
@@ -1273,17 +1278,33 @@ function renderReview(root) {
           <div class="report-imgs" style="margin-top:12px">${(row.files || []).map(f => `<img src="/api/uploads/${encodeURIComponent(f)}" data-zoom="/api/uploads/${encodeURIComponent(f)}" title="点击查看大图">`).join('')}</div>
           <div class="muted" style="font-size:12px;margin-top:8px">当前状态：${reviewBadge(row.review_status)}</div>
         </div>
+        <div id="lead-extract"></div>
         <label class="field" style="margin:0"><span>审核意见（选填）</span><textarea name="note" class="long-text" rows="3" placeholder="填写审核意见…">${esc(row.review_note || '')}</textarea></label>
       </div><div class="modal-foot"><button type="button" class="btn btn-outline" data-close>取消</button>
         <button type="submit" class="btn ${approve ? 'btn-primary' : 'btn-danger'}">确认${approve ? '通过' : '驳回'}</button></div></form>`, 'wide');
     $$('#review-form [data-zoom]').forEach(img => img.onclick = () => openImageZoom(img.dataset.zoom));
+    if (approve) {
+      api('review/' + row.id + '/parse', { silent: true }).then(res => {
+        const box = $('#lead-extract');
+        if (!box) return;
+        const f = Object.assign({}, res.fields || {}, res.linked || {});
+        const dup = res.dup_count ? `<div class="login-error show" style="margin:0 0 12px">库中已有 ${res.dup_count} 条相同联系方式/UID 的客资，请核对是否重复录入</div>` : '';
+        const unparsed = (res.fields?._unparsed || []).length
+          ? `<div class="muted" style="font-size:12px;margin-top:10px">未识别文本：${esc(res.fields._unparsed.join(' / ').slice(0, 200))}（可手动补到下方字段）</div>` : '';
+        box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4>${dup}
+          <div class="form-grid">${LEAD_LABELS.map(([k, label]) =>
+            `<label class="field"><span>${label}</span><input type="text" name="lead_${k}" value="${esc(f[k] || '')}"></label>`).join('')}</div>${unparsed}</div>`;
+      }).catch(() => {});
+    }
     $('#review-form').onsubmit = (e) => {
       e.preventDefault();
       const note = String(new FormData(e.target).get('note') || '');
+      const lead = {};
+      if (approve) $$('#review-form [name^="lead_"]').forEach(el => { lead[el.name.slice(5)] = String(el.value || '').trim(); });
       return withBusy($('#review-form button[type=submit]'), '提交中…', async () => {
         try {
-          await api('review/' + row.id, { method: 'POST', body: JSON.stringify({ status, note }) });
-          toast('审核已保存', 'ok'); closeModal(); loadReview();
+          await api('review/' + row.id, { method: 'POST', body: JSON.stringify({ status, note, ...(approve ? { lead } : {}) }) });
+          toast(approve ? '审核通过，客资信息已同步' : '审核已驳回', 'ok'); closeModal(); loadReview();
         } catch (ex) { toast(ex.message, 'err'); }
       });
     };
