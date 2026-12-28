@@ -48,6 +48,29 @@ function renderSignOrders() {
   </div>`).join('');
   $('#sign-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
 }
+const VISIT_RECORDS = [
+  ['戴总', '09:30', '黄振栋'],
+  ['罗总', '10:05', '韦立杰'],
+  ['欧建华', '10:42', '谭韦业'],
+  ['马洪波', '11:15', '华坚达'],
+  ['阮腾清', '13:20', '潘才宇'],
+  ['王学奎', '14:10', '韦立杰'],
+  ['章总', '14:48', '韦立杰'],
+  ['严总', '15:30', '黄振栋'],
+  ['黄小姐', '16:12', '廖李'],
+  ['郭总', '17:05', '韦立杰'],
+];
+function renderVisitRecords() {
+  $('#visit-count').textContent = '共 ' + VISIT_RECORDS.length + ' 批';
+  $('#visit-total').textContent = '模拟数据';
+  const rows = VISIT_RECORDS.map((x, i) => `<div class="sign-grid sign-row">
+    <span class="sign-no">${String(i + 1).padStart(2, '0')}</span>
+    <span class="sign-customer">${esc(x[0])}</span>
+    <span class="visit-time">${esc(x[1])}</span>
+    <span class="sign-owner">${esc(x[2])}</span>
+  </div>`).join('');
+  $('#visit-track').innerHTML = '<div>' + rows + '</div><div>' + rows + '</div>';
+}
 let lastScores = {};
 let editingGroup = null;
 function render(data) {
@@ -147,6 +170,7 @@ function tickClock() {
 }
 tickClock();
 renderSignOrders();
+renderVisitRecords();
 setInterval(tickClock, 1000);
 load();
 setInterval(load, 10000);
