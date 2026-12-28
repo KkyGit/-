@@ -137,7 +137,7 @@ SELECT (SELECT COUNT(*) FROM devices) AS devices,
 "
 ```
 
-参考基线：devices 155、sims 272、wechats 24、leads 2525、admins 13、employees 12、departments 6。若表数不对或为空，检查是否导错成 `test_db` 或导入失败。
+参考基线：devices 155、sims 272、wechats 24、leads 2903、admins 13、employees 12、departments 6。若表数不对或为空，检查是否导错成 `test_db` 或导入失败。
 
 ### 8. 启动后台服务
 
