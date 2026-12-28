@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
-"""每天定时截取目标大屏并发送到指定邮箱。
+"""每天定时截取目标大屏并发送到配置好的邮箱。
 
 配置：data/mail.json（不进 Git）
 {
-  "sender": "你的QQ号@qq.com",
-  "auth_code": "QQ邮箱SMTP授权码",
-  "recipient": "786978232@qq.com",
+  "accounts": [
+    {"sender": "发件QQ邮箱@qq.com", "auth_code": "16位SMTP授权码",
+     "smtp_host": "smtp.qq.com", "smtp_port": 465}
+  ],
+  "recipients": ["786978232@qq.com", "其他@example.com"],
   "send_time": "22:00",
+  "enabled": true,
   "screen_url": "http://127.0.0.1:8000/screen",
   "api_url": "http://127.0.0.1:8000/api/screen/public",
-  "smtp_host": "smtp.qq.com",
-  "smtp_port": 465,
   "chrome_path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 }
 
-运行：python3 daily_screen_mail.py           # 常驻定时
+运行：python3 daily_screen_mail.py           # 常驻定时（热加载配置）
       python3 daily_screen_mail.py --now     # 立即发一次（验证用）
+后台「系统 → 大屏邮件」页面可直接增删发件账号、收件人和发送时间，改完立即生效。
 """
 import json
 import os
+import re
 import smtplib
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from datetime import datetime
@@ -33,12 +37,13 @@ DATA = BASE / "data"
 CONFIG_FILE = DATA / "mail.json"
 LAST_FILE = DATA / "mail_last_sent.txt"
 LOG_FILE = DATA / "mail.log"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 DEFAULT_CONFIG = {
-    "sender": "",
-    "auth_code": "",
-    "recipient": "786978232@qq.com",
+    "accounts": [],
+    "recipients": [],
     "send_time": "22:00",
+    "enabled": True,
     "screen_url": "http://127.0.0.1:8000/screen",
     "api_url": "http://127.0.0.1:8000/api/screen/public",
     "smtp_host": "smtp.qq.com",
@@ -51,6 +56,8 @@ def log(msg):
     line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line, flush=True)
     try:
+        if not DATA.exists():
+            DATA.mkdir(exist_ok=True)
         with LOG_FILE.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
@@ -60,13 +67,42 @@ def log(msg):
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
-        cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        cfg.update(raw)
+    accounts = cfg.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+        # 兼容旧版单账号配置
+        if cfg.get("sender") and cfg.get("auth_code"):
+            accounts.append({
+                "sender": cfg["sender"], "auth_code": cfg["auth_code"],
+                "smtp_host": cfg.get("smtp_host", "smtp.qq.com"),
+                "smtp_port": int(cfg.get("smtp_port", 465)),
+            })
+    cfg["accounts"] = [a for a in accounts if isinstance(a, dict) and a.get("sender")]
+    recips = cfg.get("recipients")
+    if not isinstance(recips, list):
+        recips = [cfg["recipient"]] if cfg.get("recipient") else []
+    cfg["recipients"] = [x.strip() for x in recips if isinstance(x, str) and x.strip()]
     return cfg
 
 
+def save_config(cfg):
+    if not DATA.exists():
+        DATA.mkdir(exist_ok=True)
+    keep = {k: cfg[k] for k in DEFAULT_CONFIG}
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(CONFIG_FILE)
+
+
 def require_config(cfg):
-    if not cfg.get("sender") or not cfg.get("auth_code"):
-        raise RuntimeError("请先在 data/mail.json 填写 sender（发件QQ邮箱）和 auth_code（QQ邮箱SMTP授权码）")
+    good = [a for a in cfg["accounts"] if a.get("sender") and a.get("auth_code")]
+    if not good:
+        raise RuntimeError("请先在「系统 → 大屏邮件」添加发件邮箱和 SMTP 授权码")
+    if not cfg["recipients"]:
+        raise RuntimeError("请至少添加一个收件邮箱")
+    return good
 
 
 def chrome_bin(cfg):
@@ -85,13 +121,15 @@ def chrome_bin(cfg):
 
 
 def take_screenshot(cfg, path):
-    url = cfg["screen_url"]
-    cmd = [
-        chrome_bin(cfg), "--headless=new", "--disable-gpu", "--no-sandbox",
-        "--hide-scrollbars", "--window-size=1920,1080", "--virtual-time-budget=5000",
-        "--screenshot=" + str(path), url,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    with tempfile.TemporaryDirectory(prefix="screen_chrome_") as profile:
+        cmd = [
+            chrome_bin(cfg), "--headless=new", "--disable-gpu", "--no-sandbox",
+            "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
+            "--user-data-dir=" + profile,
+            "--hide-scrollbars", "--window-size=1920,1080", "--virtual-time-budget=5000",
+            "--screenshot=" + str(path), cfg["screen_url"],
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if res.returncode != 0 or not path.exists() or path.stat().st_size < 1000:
         raise RuntimeError("大屏截图失败：" + (res.stderr or res.stdout or "截图文件为空")[-500:])
     return path
@@ -109,62 +147,67 @@ def screen_summary(cfg):
         return "（大屏摘要获取失败：%s）" % e
 
 
-def send_mail(cfg, png_path, summary):
+def send_mail(cfg, png_path, summary, account, recipients):
     today = datetime.now().strftime("%Y-%m-%d")
     msg = EmailMessage()
     msg["Subject"] = "网络部 · 今日目标大屏 %s" % today
-    msg["From"] = cfg["sender"]
-    msg["To"] = cfg["recipient"]
+    msg["From"] = account["sender"]
+    msg["To"] = ", ".join(recipients)
     msg.set_content("网络部今日目标大屏（%s）\n\n%s\n\n详见附件截图。\n" % (today, summary))
     png_path = Path(png_path)
     msg.add_attachment(png_path.read_bytes(), maintype="image", subtype="png",
                        filename="screen_%s.png" % today)
-
-    host, port = cfg["smtp_host"], int(cfg["smtp_port"])
+    host, port = account.get("smtp_host") or "smtp.qq.com", int(account.get("smtp_port") or 465)
     if port == 465:
         server = smtplib.SMTP_SSL(host, port, timeout=20)
     else:
         server = smtplib.SMTP(host, port, timeout=20)
         server.starttls()
     with server:
-        server.login(cfg["sender"], cfg["auth_code"])
+        server.login(account["sender"], account["auth_code"])
         server.send_message(msg)
 
 
-def run_once(cfg):
-    require_config(cfg)
+def run_once(cfg, recipients=None, accounts=None, mark_sent=True):
+    accounts = require_config(cfg) if accounts is None else accounts
+    targets = recipients or cfg["recipients"]
+    if not targets:
+        raise RuntimeError("请至少添加一个收件邮箱")
     today = datetime.now().strftime("%Y-%m-%d")
     tmp = DATA / ("screen_%s.png" % today)
     take_screenshot(cfg, tmp)
     summary = screen_summary(cfg)
-    send_mail(cfg, tmp, summary)
-    LAST_FILE.write_text(today, encoding="utf-8")
-    log("已发送大屏截图至 %s（%s，%s 字节）" % (cfg["recipient"], today, tmp.stat().st_size))
     try:
-        tmp.unlink()
-    except Exception:
-        pass
+        for acc in accounts:
+            send_mail(cfg, tmp, summary, acc, targets)
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+    if mark_sent:
+        LAST_FILE.write_text(today, encoding="utf-8")
+    return len(accounts) * len(targets)
 
 
 def main():
-    cfg = load_config()
-    if not DATA.exists():
-        DATA.mkdir(exist_ok=True)
     if "--now" in sys.argv:
-        run_once(cfg)
+        run_once(load_config())
         return
-    require_config(cfg)
-    hh, mm = (cfg.get("send_time") or "22:00").split(":")[:2]
-    target = int(hh) * 60 + int(mm)
-    log("定时启动：每天 %s 发送大屏截图至 %s" % (cfg["send_time"], cfg["recipient"]))
+    log("定时启动：每天 %s 发送大屏截图" % load_config().get("send_time", "22:00"))
     while True:
         now = datetime.now()
-        last = LAST_FILE.read_text(encoding="utf-8").strip() if LAST_FILE.exists() else ""
-        if now.hour * 60 + now.minute >= target and last != now.strftime("%Y-%m-%d"):
-            try:
-                run_once(cfg)
-            except Exception as e:
-                log("发送失败：%s" % e)
+        try:
+            cfg = load_config()
+            if cfg.get("enabled", True):
+                hh, mm = (cfg.get("send_time") or "22:00").split(":")[:2]
+                target = int(hh) * 60 + int(mm)
+                last = LAST_FILE.read_text(encoding="utf-8").strip() if LAST_FILE.exists() else ""
+                if now.hour * 60 + now.minute >= target and last != now.strftime("%Y-%m-%d"):
+                    n = run_once(cfg)
+                    log("已发送 %s 封大屏截图至 %s" % (n, "、".join(cfg["recipients"])))
+        except Exception as e:
+            log("发送失败：%s" % e)
         time.sleep(30)
 
 

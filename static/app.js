@@ -11,6 +11,7 @@ const VIEW_TITLES = {
   options: ['选项字典', '下拉选项与状态词典'], logs: ['操作日志', '管理员变更记录'],
   users: ['账号管理', '后台账号与独立菜单授权'],
   trash: ['回收站', '已删除业务台账，可恢复或彻底删除'],
+  'mail-config': ['大屏邮件', '发件邮箱、收件人与每日定时发送'],
 };
 const PERM_NAMES = {
   devices: '设备账号', sims: '手机卡', wechats: '微信号',
@@ -436,7 +437,7 @@ async function enterApp() {
     const v = a.dataset.view;
     const show = v === 'screen' ? true
       : v === 'screen-manage' ? !!(state.user.is_super || state.user.is_group_leader)
-      : v === 'trash' ? !!state.user.is_super
+      : (v === 'trash' || v === 'mail-config') ? !!state.user.is_super
       : can(v) && !((v === 'review' || v === 'leads') && !state.user.is_super);
     a.dataset.denied = show ? '' : '1';
     a.classList.toggle('hidden', !show);
@@ -490,10 +491,11 @@ window.addEventListener('hashchange', () => {
 /* ---------------- router ---------------- */
 function renderView(name) {
   if (!VIEW_TITLES[name] || (name === 'screen-manage' ? !state.user
-    : name === 'trash' ? !state.user?.is_super : !can(name))) {
+    : (name === 'trash' || name === 'mail-config') ? !state.user?.is_super : !can(name))) {
     const firstNav = $$('.nav-item').find(a => a.dataset.view && VIEW_TITLES[a.dataset.view]
       && !a.classList.contains('hidden')
-      && (a.dataset.view === 'trash' ? !!state.user?.is_super : can(a.dataset.view)));
+      && ((a.dataset.view === 'trash' || a.dataset.view === 'mail-config')
+        ? !!state.user?.is_super : can(a.dataset.view)));
     const first = firstNav ? firstNav.dataset.view : Object.keys(VIEW_TITLES).find(k => can(k));
     if (!first) {
       state.view = '';
@@ -518,7 +520,7 @@ function renderView(name) {
     wechats: renderWechats, notes: renderNotes, cancelled: renderCancelled,
     reports: renderReports, review: renderReview, leads: renderLeads, lookup: renderLookup,
     employees: renderEmployees, options: renderOptions, logs: renderLogs, users: renderUsers,
-    trash: renderTrash,
+    trash: renderTrash, 'mail-config': renderMailConfig,
   }[name];
   fn(root);
 }
@@ -2182,5 +2184,126 @@ function renderTrash(root) {
   load();
 }
 
+
+/* ---------------- mail-config: 大屏邮件定时发送 ---------------- */
+async function renderMailConfig(root) {
+  root.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
+  let d;
+  try { d = await api('mail-config'); } catch (e) { root.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`; return; }
+  const cfg = d.config || {};
+  cfg.accounts = cfg.accounts || [];
+  cfg.recipients = cfg.recipients || [];
+  root.innerHTML = `<div class="card">
+      <div class="card-head"><h3>发件邮箱（SMTP）</h3><small>授权码只保存在本机 data/mail.json，不进 Git；留空或 ******** 表示不修改原授权码</small></div>
+      <div class="card-body">
+        <div id="mail-accounts"></div>
+        <div class="form-grid" style="margin-top:14px;align-items:end">
+          <label class="field"><span>发件邮箱</span><input id="ma-sender" placeholder="如 123456@qq.com"></label>
+          <label class="field"><span>SMTP 服务器</span><input id="ma-host" value="smtp.qq.com"></label>
+          <label class="field"><span>端口</span><input id="ma-port" type="number" value="465"></label>
+          <label class="field"><span>SMTP 授权码</span><input id="ma-code" placeholder="16 位授权码" autocomplete="off"></label>
+          <button type="button" class="btn btn-outline" id="ma-add">+ 添加发件账号</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>收件人与定时</h3><small>可添加多个收件邮箱；每个发件账号都会把大屏截图发给全部收件人</small></div>
+      <div class="card-body">
+        <div id="mail-recips" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px"></div>
+        <div style="display:flex;gap:8px;max-width:520px">
+          <input id="mr-input" placeholder="添加收件邮箱，如 786978232@qq.com">
+          <button type="button" class="btn btn-outline" id="mr-add">添加</button>
+        </div>
+        <div class="form-grid" style="margin-top:16px;max-width:520px">
+          <label class="field"><span>每日发送时间</span><input type="time" id="mc-time" value="${esc(cfg.send_time || '22:00')}"></label>
+          <label class="field"><span>定时发送</span><select id="mc-enabled">
+            <option value="1" ${cfg.enabled !== false ? 'selected' : ''}>启用</option>
+            <option value="0" ${cfg.enabled === false ? 'selected' : ''}>暂停</option>
+          </select></label>
+        </div>
+        <div style="margin-top:16px"><button type="button" class="btn btn-primary" id="mc-save">保存配置</button>
+          <span class="muted" style="font-size:12px;margin-left:10px">保存后定时脚本自动热加载，无需重启</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>立即测试发送</h3><small>测试发送不影响今晚定时发送</small></div>
+      <div class="card-body">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="mt-account" style="width:auto"></select>
+          <input id="mt-recip" placeholder="测试收件邮箱（留空发给全部收件人）" style="width:280px">
+          <button type="button" class="btn btn-primary" id="mt-send">发送大屏截图</button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:10px">上次定时发送：${esc(d.last_sent || '尚未发送')}</div>
+        <div id="mt-log" class="muted" style="font-size:12px;white-space:pre-wrap;line-height:1.7;margin-top:10px">${esc((d.log || []).slice(-6).join('\n'))}</div>
+      </div>
+    </div>`;
+
+  function drawAccounts() {
+    $('#mail-accounts').innerHTML = cfg.accounts.length
+      ? `<table><thead><tr><th>发件邮箱</th><th>SMTP 服务器</th><th>授权码</th><th style="width:90px">操作</th></tr></thead><tbody>
+        ${cfg.accounts.map((a, i) => `<tr><td>${esc(a.sender)}</td><td>${esc(a.smtp_host || 'smtp.qq.com')}:${esc(a.smtp_port || 465)}</td>
+          <td>${a.auth_code ? '<span class="badge b-normal">已配置</span>' : '<span class="muted">未配置</span>'}</td>
+          <td><button type="button" class="link-btn danger" data-del-acc="${i}">删除</button></td></tr>`).join('')}
+        </tbody></table>`
+      : '<div class="muted" style="font-size:13px">还没有发件账号，请先在下方添加。</div>';
+    $$('#mail-accounts [data-del-acc]').forEach(b => b.onclick = () => {
+      cfg.accounts.splice(+b.dataset.delAcc, 1); drawAccounts(); drawTestAccounts();
+    });
+  }
+  function drawRecips() {
+    $('#mail-recips').innerHTML = cfg.recipients.length
+      ? cfg.recipients.map((r, i) => `<span class="tag" style="display:inline-flex;align-items:center;gap:6px">${esc(r)}
+          <button type="button" data-del-recip="${i}" style="border:0;background:none;cursor:pointer;color:inherit;font-size:14px;line-height:1">×</button></span>`).join('')
+      : '<span class="muted" style="font-size:13px">还没有收件邮箱。</span>';
+    $$('#mail-recips [data-del-recip]').forEach(b => b.onclick = () => {
+      cfg.recipients.splice(+b.dataset.delRecip, 1); drawRecips();
+    });
+  }
+  function drawTestAccounts() {
+    $('#mt-account').innerHTML = cfg.accounts.length
+      ? cfg.accounts.map(a => `<option value="${esc(a.sender)}">${esc(a.sender)}</option>`).join('')
+      : '<option value="">无发件账号</option>';
+  }
+  drawAccounts(); drawRecips(); drawTestAccounts();
+
+  $('#ma-add').onclick = () => {
+    const sender = $('#ma-sender').value.trim(), host = $('#ma-host').value.trim() || 'smtp.qq.com';
+    const port = +$('#ma-port').value || 465, code = $('#ma-code').value.trim();
+    if (!sender || !code) return toast('请填写发件邮箱和 SMTP 授权码', 'err');
+    if (cfg.accounts.some(a => a.sender === sender)) return toast('该发件邮箱已添加', 'err');
+    cfg.accounts.push({ sender, smtp_host: host, smtp_port: port, auth_code: code });
+    $('#ma-sender').value = ''; $('#ma-code').value = '';
+    drawAccounts(); drawTestAccounts();
+  };
+  $('#mr-add').onclick = () => {
+    const v = $('#mr-input').value.trim();
+    if (!v) return toast('请输入收件邮箱', 'err');
+    if (!cfg.recipients.includes(v)) cfg.recipients.push(v);
+    $('#mr-input').value = ''; drawRecips();
+  };
+  $('#mr-input').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#mr-add').click(); } };
+  $('#mc-save').onclick = () => withBusy($('#mc-save'), '保存中…', async () => {
+    const body = {
+      accounts: cfg.accounts,
+      recipients: cfg.recipients,
+      send_time: $('#mc-time').value || '22:00',
+      enabled: $('#mc-enabled').value === '1',
+    };
+    try {
+      await api('mail-config', { method: 'POST', body: JSON.stringify(body) });
+      toast('大屏邮件配置已保存', 'ok'); renderMailConfig(root);
+    } catch (ex) { toast(ex.message, 'err'); }
+  });
+  $('#mt-send').onclick = () => withBusy($('#mt-send'), '发送中…', async () => {
+    try {
+      const res = await api('mail-config/test', {
+        method: 'POST',
+        body: JSON.stringify({ sender: $('#mt-account').value, recipient: $('#mt-recip').value.trim() }),
+      });
+      toast('已发送截图至 ' + res.to.join('、'), 'ok');
+      renderMailConfig(root);
+    } catch (ex) { toast(ex.message, 'err'); }
+  });
+}
 
 start();

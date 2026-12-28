@@ -175,7 +175,7 @@ python3 server.py --host 0.0.0.0 --port 8000
 - 除本文档约定的 MySQL 连接密码 `123456` 外，不要把其他明文密码写进会被 Git 跟踪的文件
 - **不要**重新初始化空库覆盖导入数据；程序启动时会自动做兼容迁移（新增列/索引）
 - 多台机器各自跑后台连同一个 MySQL 时，注意 `data/uploads/` 是各机本地目录：A 机上传的图片 B 机看不到，需集中上传或挂共享目录
-- 如需每日 22:00 自动把大屏截图发到 `786978232@qq.com`，在 `data/mail.json` 填 `sender` 和 QQ 邮箱 SMTP `auth_code` 后，常驻运行 `python3 daily_screen_mail.py`（先用 `--now` 试发）；`data/mail.json` 不进 Git
+- 如需每日 22:00 自动把大屏截图发到指定邮箱，在后台「系统 → 大屏邮件」添加发件邮箱、QQ 邮箱 SMTP 授权码、收件人和发送时间，并常驻运行 `python3 daily_screen_mail.py`；配置保存在 `data/mail.json`（不进 Git）
 
 ## 常见问题速查
 

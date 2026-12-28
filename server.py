@@ -1159,6 +1159,8 @@ class Handler(BaseHTTPRequestHandler):
         if root == "roles":
             self.require_perm(admin, "users", "view" if method == "GET" else "edit")
             return self.roles_api(conn, method, admin, sub)
+        if root == "mail-config":
+            return self.mail_config_api(conn, method, admin, sub)
         if root == "settings" and sub == "password" and method == "POST":
             return self.change_password(conn, admin)
         if root == "export" and sub == "xlsx" and method == "GET":
@@ -1812,6 +1814,79 @@ class Handler(BaseHTTPRequestHandler):
             audit(conn, admin["username"], "删除管理员", "admin", row["username"], "")
             conn.commit()
             return self.send_json({"ok": True})
+        raise APIError(405, "方法不允许")
+
+    def mail_config_api(self, conn, method, admin, sub):
+        import daily_screen_mail as mail_mod
+        if not admin["is_super"]:
+            raise APIError(403, "仅超级管理员可配置大屏邮件")
+        cfg = mail_mod.load_config()
+        if method == "GET" and not sub:
+            masked = dict(cfg)
+            masked["accounts"] = [
+                {"sender": a.get("sender", ""), "auth_code": "********" if a.get("auth_code") else "",
+                 "smtp_host": a.get("smtp_host", "smtp.qq.com"), "smtp_port": int(a.get("smtp_port") or 465)}
+                for a in cfg.get("accounts", [])]
+            lines = []
+            if mail_mod.LOG_FILE.exists():
+                lines = mail_mod.LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+            last = mail_mod.LAST_FILE.read_text(encoding="utf-8").strip() if mail_mod.LAST_FILE.exists() else ""
+            return self.send_json({"ok": True, "config": masked, "last_sent": last, "log": lines})
+        if method == "POST" and not sub:
+            body = self.read_json()
+            old_codes = {a.get("sender"): a.get("auth_code", "") for a in cfg.get("accounts", [])}
+            accounts = []
+            for a in (body.get("accounts") or []):
+                sender = str(a.get("sender") or "").strip()
+                code = str(a.get("auth_code") or "").strip()
+                if not mail_mod.EMAIL_RE.match(sender):
+                    raise APIError(400, "发件邮箱格式不正确：" + sender)
+                if not code or code == "********":
+                    code = old_codes.get(sender, "")
+                if not code:
+                    raise APIError(400, "请填写 %s 的 SMTP 授权码" % sender)
+                try:
+                    port = int(a.get("smtp_port") or 465)
+                except Exception:
+                    raise APIError(400, "SMTP 端口必须是数字")
+                if not 1 <= port <= 65535:
+                    raise APIError(400, "SMTP 端口超出范围")
+                accounts.append({"sender": sender, "auth_code": code,
+                                 "smtp_host": self.clean(a.get("smtp_host") or "smtp.qq.com", 120), "smtp_port": port})
+            recips = [str(x).strip() for x in (body.get("recipients") or []) if str(x).strip()]
+            for r in recips:
+                if not mail_mod.EMAIL_RE.match(r):
+                    raise APIError(400, "收件邮箱格式不正确：" + r)
+            send_time = str(body.get("send_time") or "22:00").strip()
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", send_time):
+                raise APIError(400, "发送时间格式应为 HH:MM，如 22:00")
+            cfg["accounts"] = accounts
+            cfg["recipients"] = recips
+            cfg["send_time"] = send_time
+            cfg["enabled"] = bool(body.get("enabled", True))
+            mail_mod.save_config(cfg)
+            audit(conn, admin["username"], "修改大屏邮件配置", "系统", "",
+                  "发件账号 %s 个，收件人 %s 个，每日 %s" % (len(accounts), len(recips), send_time))
+            conn.commit()
+            return self.send_json({"ok": True})
+        if method == "POST" and sub == "test":
+            body = self.read_json()
+            good = [a for a in cfg["accounts"] if a.get("sender") and a.get("auth_code")]
+            if not good:
+                raise APIError(400, "请先添加发件邮箱与 SMTP 授权码")
+            sender = self.clean(body.get("sender", ""), 191)
+            acc = next((a for a in good if a["sender"] == sender), good[0])
+            target = self.clean(body.get("recipient", ""), 191)
+            recips = [target] if target else cfg["recipients"]
+            if not recips:
+                raise APIError(400, "请填写收件邮箱")
+            try:
+                n = mail_mod.run_once(cfg, recipients=recips, accounts=[acc], mark_sent=False)
+            except Exception as e:
+                raise APIError(400, "发送失败：" + str(e))
+            audit(conn, admin["username"], "测试大屏邮件", "系统", "", "发件 %s → %s" % (acc["sender"], ", ".join(recips)))
+            conn.commit()
+            return self.send_json({"ok": True, "sent": n, "from": acc["sender"], "to": recips})
         raise APIError(405, "方法不允许")
 
     def change_password(self, conn, admin):
