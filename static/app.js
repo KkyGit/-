@@ -1298,7 +1298,7 @@ function renderReview(root) {
         const dup = res.dup_count ? `<div class="login-error show" style="margin:0 0 12px">库中已有 ${res.dup_count} 条相同联系方式/UID 的客资，请核对是否重复录入</div>` : '';
         const unparsed = (res.fields?._unparsed || []).length
           ? `<div class="muted" style="font-size:12px;margin-top:10px">未识别文本：${esc(res.fields._unparsed.join(' / ').slice(0, 200))}（可手动补到下方字段）</div>` : '';
-        box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4>${dup}
+        box.innerHTML = `<div class="form-section"><h4>提取客资信息 · 核对后入库</h4><div class="muted" style="font-size:12px;margin:0 0 10px">客资日期自动取上报时间（${esc((row.created_at || '').slice(0, 10))}），无需填写</div>${dup}
           <div class="form-grid">${REPORT_FIELDS.map(([k, label]) =>
             `<label class="field"><span>${label}</span><input type="text" name="lead_${k}" value="${esc(f[k] || '')}"></label>`).join('')}</div>${unparsed}</div>`;
       }).catch(() => {});

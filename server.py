@@ -2270,12 +2270,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         raise APIError(405, "方法不允许")
 
-    def sync_lead_from_review(self, conn, admin, rid, lead_data):
-        """审核通过时把管理员确认后的客资字段同步到 leads，source_report_id 保证幂等。"""
+    def sync_lead_from_review(self, conn, admin, rid, lead_data, uploaded_at=""):
+        """审核通过时把管理员确认后的客资字段同步到 leads，日期取上报上传时间。"""
         fields = {k: self.clean(str(lead_data.get(k) or ""), lim)
                   for k, lim in LEAD_FIELD_LIMITS.items()}
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", fields["lead_date"]):
-            fields["lead_date"] = datetime.now().strftime("%Y-%m-%d")
+        upload_date = str(uploaded_at or "")[:10]
+        fields["lead_date"] = upload_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", upload_date) \
+            else datetime.now().strftime("%Y-%m-%d")
         t = now()
         existing = conn.execute("SELECT id FROM leads WHERE source_report_id=?", (rid,)).fetchone()
         if existing:
@@ -2365,7 +2366,7 @@ class Handler(BaseHTTPRequestHandler):
             audit(conn, admin["username"], "审核客资", "客资列表", sub,
                   f"{label}" + (" · " + note if note else ""))
             if status == "approved" and isinstance(body.get("lead"), dict):
-                self.sync_lead_from_review(conn, admin, int(sub), body["lead"])
+                self.sync_lead_from_review(conn, admin, int(sub), body["lead"], row["created_at"])
             elif status == "rejected":
                 self.unlink_lead_from_review(conn, admin, int(sub))
             notify(conn, row["username"], "review_" + status,
